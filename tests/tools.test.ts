@@ -1,23 +1,3 @@
-
-test("preflight: repeated git checks short-circuit until a write happens, and test runs are capped", async () => {
-  const { preflight, MAX_TEST_RUNS } = await import("../src/core/toolSchedule.ts");
-  const state = { writeEpoch: 0, familyChecks: new Map<string, number>(), testRuns: 0 };
-  const git = { request: { id: "1", name: "Bash", input: { command: "git status --short" } } } as never;
-  const gitOther = { request: { id: "2", name: "Bash", input: { command: "git --no-pager diff" } } } as never;
-  const pytest = { request: { id: "3", name: "Bash", input: { command: ".venv/Scripts/python.exe -m pytest -q" } } } as never;
-  const read = { request: { id: "4", name: "Read", input: { file_path: "a.ts" } } } as never;
-
-  assert.equal(preflight(state, git), null, "first check runs");
-  assert.match(String(preflight(state, git)), /Nothing changed since your last git:status/);
-  assert.equal(preflight(state, read), null, "non-shell tools are untouched");
-  state.writeEpoch += 1;
-  assert.equal(preflight(state, git), null, "a write re-arms the check");
-  assert.equal(preflight(state, gitOther), null, "a different family is independent");
-
-  for (let i = 0; i < MAX_TEST_RUNS; i++) assert.equal(preflight(state, pytest), null);
-  assert.match(String(preflight(state, pytest)), /already run tests/);
-});
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { partitionCalls, prepareCall, executeCall, ToolRegistry } from "../src/tools/registry.ts";
@@ -535,4 +515,41 @@ test("read cache: eviction keeps the cache bounded", async () => {
   assert.equal(lookupRead("f0", 1, 10, 0, 10), null, "oldest entry evicted");
   assert.ok(lookupRead("f39", 1, 10, 39, 10), "newest entry kept");
   clearReadCache();
+});
+
+test("Read: default pages cover every line; explicit windows do not reuse shortened cache entries", async (t) => {
+  const { ReadTool } = await import("../src/tools/fsTools.ts");
+  const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const path = await import("node:path");
+  const root = await mkdtemp(path.join(tmpdir(), "jys-read-page-"));
+  t.after(() => rm(root,{recursive:true,force:true}));
+  const file = path.join(root,"sample.txt");
+  const lines = Array.from({length:500},(_,i)=>`${i} ${"x".repeat(60)}`);
+  lines[225] = "long".repeat(2500); // a page must still advance over a single oversized line
+  await writeFile(file,lines.join("\r\n"));
+  const read = (params: Record<string,unknown>) => ReadTool.call({file_path:file,...params},ctx());
+  const first = await read({});
+  assert.match(first.content,/continue with offset=/);
+  const explicit = await read({limit:2000});
+  assert.match(explicit.content,/500\t499 /);
+  const cached = await read({});
+  assert.equal(cached.metadata?.cached,true);
+  assert.equal(cached.content,first.content);
+  let page = first;
+  const recovered = [];
+  while (true) {
+    const block = page.content.split("\n").filter(line=>/^\d+\t/.test(line));
+    assert.ok(block.length);
+    for (const entry of block) {
+      const [n, text] = entry.split("\t");
+      assert.equal(Number(n),recovered.length+1);
+      recovered.push(text);
+    }
+    const next = /continue with offset=(\d+)/.exec(page.content);
+    if (!next) break;
+    assert.equal(Number(next[1]),recovered.length+1);
+    page = await read({offset:Number(next[1])});
+  }
+  assert.deepEqual(recovered,lines);
 });

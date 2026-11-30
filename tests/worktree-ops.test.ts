@@ -298,3 +298,14 @@ test("mergeBranchesAsync: async resolver failure rolls back", async () => {
   assert.equal(trackedDirty(dir), "", "失败后必须回滚干净");
 });
 
+
+test("verify timeout stops the shell's child before it can write", async () => {
+  const dir = repo();
+  writeFileSync(path.join(dir, "delayed.cjs"), "setTimeout(() => require('fs').writeFileSync('late', 'unexpected'), 1400)");
+  const result = await runVerify(dir, "node delayed.cjs", 400);
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 124);
+  assert.match(result.tail, /超时/);
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  assert.equal(existsSync(path.join(dir, "late")), false);
+});

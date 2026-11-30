@@ -586,6 +586,12 @@ export class Session {
             maxChars: summaryBudgetChars(this.contextWindow),
             focus,
             signal: new AbortController().signal,
+            onUsage: (usage) => {
+              this.stats.inputTokens += usage.inputTokens;
+              this.stats.outputTokens += usage.outputTokens;
+              this.stats.cacheReadTokens = (this.stats.cacheReadTokens ?? 0) + (usage.cacheReadTokens ?? 0);
+              this.stats.cacheCreationTokens = (this.stats.cacheCreationTokens ?? 0) + (usage.cacheCreationTokens ?? 0);
+            },
           })
         : null;
       if (summary && split.older.length) {

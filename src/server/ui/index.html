@@ -41,16 +41,25 @@
           <button class="ghost sidebar-toggle" id="sidebarToggle" title="会话列表">☰</button>
           <span class="dot" id="statusDot"></span>
           <span class="title" id="sessionTitle">新会话</span>
-          <button class="ghost ws-chip" id="workspaceChip" title="切换工作区">📁 <span id="wsName">workspace</span></button>
+          <button class="ghost ws-chip" id="workspaceChip" title="切换工作区"><span aria-hidden="true">⌂</span> <span id="wsName">workspace</span></button>
           <span class="tag mono" id="modelTag">—</span>
           <span class="tag mono" id="sandboxTag">—</span>
         </div>
         <div class="topbar-right">
           <span class="plugin-slot-header" id="pluginHeaderSlot"></span>
+          <span class="chip warn" id="sandboxWarn" title="OS 沙箱未生效" style="display:none">⚠ 沙箱未强制</span>
+          <span class="chip mono" id="statsChip" title="点击查看 Token 与上下文明细">—</span>
+          <span class="cost mono" id="costLabel"></span>
+          <button class="ghost" id="settingsBtn" title="模型与权限设置">设置</button>
+          <details class="session-options">
+            <summary>会话选项</summary>
+            <div class="options-sheet">
+          <label for="agentModeSelect">工作模式</label>
           <select id="agentModeSelect" title="工作模式">
             <option value="default">普通模式</option>
             <option value="makePlugin">插件开发</option>
           </select>
+          <label for="modeSelect">权限模式</label>
           <select id="modeSelect" title="权限模式">
             <option value="default">默认</option>
             <option value="acceptEdits">自动接受编辑</option>
@@ -59,17 +68,18 @@
             <option value="dontAsk">不询问</option>
             <option value="bypassPermissions">完全放行</option>
           </select>
+          <label for="sandboxSelect">文件沙箱</label>
           <select id="sandboxSelect" title="文件沙箱">
             <option value="read-only">只读</option>
             <option value="workspace-write">工作区可写</option>
             <option value="danger-full-access">完全放行</option>
           </select>
-          <span class="chip warn" id="sandboxWarn" title="OS 沙箱未生效" style="display:none">⚠ 沙箱未强制</span>
-          <span class="chip mono" id="statsChip" title="点击查看 Token 与上下文明细">—</span>
-          <span class="cost mono" id="costLabel"></span>
-          <button class="ghost" id="settingsBtn" title="模型与权限设置">设置</button>
+            <div class="options-actions">
           <button class="ghost" id="undoBtn" title="撤销最近一次文件修改">撤销</button>
           <button class="ghost" id="compactBtn" title="压缩上下文">压缩</button>
+            </div>
+            </div>
+          </details>
         </div>
       </header>
 
@@ -80,12 +90,12 @@
       <footer class="composer">
         <div class="plugin-slot-composer" id="pluginComposerSlot"></div>
         <div class="attachments hidden" id="attachments"></div>
-        <textarea id="input" rows="1" placeholder="给 Agent 发消息…   Enter 发送 · Shift+Enter 换行 · Ctrl+K 命令 · 可直接粘贴图片"></textarea>
+        <textarea id="input" rows="1" aria-label="任务描述" placeholder="描述任务，或粘贴图片…"></textarea>
         <div class="composer-actions">
-          <button class="ghost" id="attachBtn" title="添加图片">图片</button>
+          <button class="ghost" id="attachBtn" title="添加图片">＋ 图片</button>
           <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
           <span class="meter" id="meter"></span>
-          <button class="primary" id="sendBtn">发送</button>
+          <button class="primary" id="sendBtn" title="Enter 发送，Shift+Enter 换行">发送 ↑</button>
           <button class="danger hidden" id="stopBtn">停止</button>
         </div>
       </footer>
@@ -102,7 +112,7 @@
   </div>
 
   <div class="modal-backdrop hidden" id="permModal">
-    <div class="modal">
+    <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="permTitle">
       <div class="modal-head">
         <span class="warn-icon">!</span>
         <div>
@@ -121,7 +131,7 @@
   </div>
 
   <div class="modal-backdrop hidden" id="confirmModal">
-    <div class="modal confirm">
+    <div class="modal confirm" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
       <h3 id="confirmTitle">确认</h3>
       <p class="muted" id="confirmText"></p>
       <div class="modal-actions">
@@ -132,10 +142,10 @@
   </div>
 
   <div class="modal-backdrop hidden" id="wsModal">
-    <div class="modal ws-modal">
+    <div class="modal ws-modal" role="dialog" aria-modal="true" aria-labelledby="workspaceTitle">
       <div class="settings-head">
-        <h3>选择工作区</h3>
-        <button class="icon-btn" id="wsClose">×</button>
+        <h3 id="workspaceTitle">选择工作区</h3>
+        <button class="icon-btn" id="wsClose" aria-label="关闭工作区选择">×</button>
       </div>
       <div class="settings-body">
         <div class="form-row">
@@ -181,10 +191,10 @@
   </div>
 
   <div class="modal-backdrop hidden" id="settingsModal">
-    <div class="modal settings">
+    <div class="modal settings" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
       <div class="settings-head">
-        <h3>设置</h3>
-        <button class="icon-btn" id="settingsClose">×</button>
+        <h3 id="settingsTitle">设置</h3>
+        <button class="icon-btn" id="settingsClose" aria-label="关闭设置">×</button>
       </div>
       <div class="settings-body" id="settingsBody"></div>
       <div class="settings-foot">

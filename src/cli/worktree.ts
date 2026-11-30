@@ -169,8 +169,15 @@ export async function runWorktree(argv: string[], workspace: string): Promise<nu
     if (!name) { console.log(usage()); return 2; }
     const onto = flags.onto ?? currentBranch(repoRoot) ?? "main";
     const items = await listWorktrees(repoRoot);
-    const target = items.find((w) => w.branch === (name.startsWith("jys/") ? name : "jys/" + name) || w.path.endsWith(path.sep + name));
-    if (!target) { console.error("找不到工作树：" + name); return 1; }
+    const linked = items.filter(w => !w.isMain);
+    const branch = name.startsWith("jys/") ? name : "jys/" + name;
+    const exact = linked.find(w => w.branch === branch);
+    const matches = exact ? [exact] : linked.filter(w => path.basename(w.path) === name);
+    if (matches.length !== 1) {
+      console.error(matches.length ? "工作树目录名有歧义：" + name : "找不到任务工作树：" + name);
+      return 1;
+    }
+    const target = matches[0];
     const res = await withRepoLock(repoRoot, () => rebaseWorktree(target.path, onto));
     if (!res.ok) { console.error("拿不到仓库锁：" + res.error); return 1; }
     const r = res.value;

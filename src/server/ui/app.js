@@ -410,7 +410,7 @@ function noticeLine(text, level) {
 function emptyState() {
   const wrap = el("div", "empty");
   wrap.innerHTML =
-    "<h2>准备就绪</h2><p>这是一个完整的 Agent Harness：能读写文件、执行命令、调用 MCP 工具与技能，任何有风险的操作都会先询问你。</p>";
+    '<div class="welcome-mark" aria-hidden="true">&gt;_</div><h2>今天想做点什么？</h2><p>从当前工作区开始，阅读代码、整理项目或实现一个想法。</p>';
   const hints = el("div", "hints");
   for (const [label, prompt] of [
     ["总结这个仓库", "读一下 README，用五条要点总结这个项目的架构。"],

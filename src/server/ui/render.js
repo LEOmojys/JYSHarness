@@ -21,7 +21,7 @@ function resetTurnWindow() {
 /** 这条消息是不是"用户发起了一轮"（元提示不算，它们只是旁注）。 */
 function isUserTurnStart(m) {
   if (m.role !== "user" || m.isMeta) return false;
-  return (m.content || []).some((b) => b.type === "text" && String(b.text || "").trim());
+  return (m.content || []).some((b) => b.type === "image" || (b.type === "text" && String(b.text || "").trim()));
 }
 
 /**
@@ -69,7 +69,10 @@ function splitTurn(items) {
   let finalText = "";
   items.forEach((m, i) => {
     if (i === finalIndex) {
-      finalText = (m.content || []).filter((b) => b.type === "text").map((b) => b.text).join("");
+      const blocks = m.content || [];
+      finalText = blocks.filter((b) => b.type === "text").map((b) => b.text).join("");
+      const thinking = blocks.filter((b) => b.type === "thinking" && String(b.text || "").trim());
+      if (thinking.length) process.push({ ...m, content: thinking });
       return;
     }
     process.push(m);

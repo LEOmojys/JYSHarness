@@ -37,7 +37,7 @@ export interface OpenAIProviderOptions {
 
 type WireMessage =
   | { role: "system" | "user"; content: string }
-  | { role: "assistant"; content: string | null; tool_calls?: WireToolCall[] }
+  | { role: "assistant"; content: string | null; reasoning_content?: string; tool_calls?: WireToolCall[] }
   | { role: "tool"; tool_call_id: string; content: string };
 
 interface WireToolCall {
@@ -66,7 +66,7 @@ export class OpenAIProvider implements ModelProvider {
   async *stream(req: ModelRequest): AsyncGenerator<StreamEvent> {
     const body = {
       model: req.model || this.model,
-      messages: toWire(req.messages, req.system),
+      messages: toWire(req.messages, req.system, this.id === "deepseek" && req.tools.length ? (req.model || this.model) : undefined),
       tools: req.tools.map((t) => ({
         type: "function",
         function: { name: t.name, description: t.description, parameters: t.inputSchema },
@@ -119,10 +119,10 @@ export class OpenAIProvider implements ModelProvider {
         // OpenAI 的 prompt_tokens **已包含** cached_tokens，而 Anthropic 的 input_tokens
         // 不含缓存部分。不对齐的话：成本把命中段算了两次、校准系数虚高最多 2x、
         // cacheHitRate 的分母翻倍（全命中只显示 50%）。
-        const cached = chunk.usage.prompt_tokens_details?.cached_tokens ?? 0;
+        const cached = chunk.usage.prompt_tokens_details?.cached_tokens ?? chunk.usage.prompt_cache_hit_tokens ?? 0;
         const prompt = chunk.usage.prompt_tokens ?? 0;
         usage = {
-          inputTokens: Math.max(0, prompt - cached),
+          inputTokens: Math.max(0, chunk.usage.prompt_cache_miss_tokens ?? (prompt - cached)),
           outputTokens: chunk.usage.completion_tokens ?? 0,
           // OpenAI 的前缀缓存是自动的，只回报命中量，没有 cache_control 标记。
           cacheReadTokens: cached,
@@ -163,8 +163,10 @@ export class OpenAIProvider implements ModelProvider {
     }
 
     const content: ContentBlock[] = [];
-    // 推理内容放在消息最前面：UI 折叠展示；toWire 只映射 text/tool_use，不会发给模型
-    if (reasoningText.trim()) content.push({ type: "thinking", text: reasoningText.trim() });
+    // Only native DeepSeek tool sessions may replay their own unmodified reasoning.
+    if (reasoningText.trim()) content.push(this.id === "deepseek" && req.tools.length
+      ? { type: "thinking", text: reasoningText, deepseekToolModel: req.model || this.model }
+      : { type: "thinking", text: reasoningText.trim() });
     const text = textParts.join("");
     if (text.trim().length) content.push({ type: "text", text });
     for (const [idx, call] of [...calls.entries()].sort((a, b) => a[0] - b[0])) {
@@ -201,7 +203,7 @@ export class OpenAIProvider implements ModelProvider {
 }
 
 /** Exported for tests: the wire format is a contract with the API. */
-export function toWire(messages: Message[], system: string): WireMessage[] {
+export function toWire(messages: Message[], system: string, deepseekToolModel?: string): WireMessage[] {
   const out: WireMessage[] = [];
   if (system) out.push({ role: "system", content: system });
   for (const m of messages) {
@@ -214,8 +216,10 @@ export function toWire(messages: Message[], system: string): WireMessage[] {
           type: "function" as const,
           function: { name: b.name, arguments: JSON.stringify(b.input ?? {}) },
         }));
+      const reasoning = deepseekToolModel ? m.content.flatMap(b => b.type === "thinking" && b.deepseekToolModel === deepseekToolModel ? [b.text] : []).join("") : "";
       out.push({
         role: "assistant",
+        ...(reasoning ? { reasoning_content: reasoning } : {}),
         content: text.length ? text : null,
         ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
       });

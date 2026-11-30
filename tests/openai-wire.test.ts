@@ -49,7 +49,7 @@ function providerFor(port: string) {
 }
 
 async function collect(p: OpenAIProvider) {
-  const events: { type: string; text?: string; message?: { content: unknown[]; stopReason?: string } }[] = [];
+  const events: { type: string; text?: string; message?: { content: unknown[]; stopReason?: string; usage?: unknown } }[] = [];
   for await (const ev of p.stream({
     model: "gpt-test",
     system: "be brief",
@@ -298,3 +298,35 @@ test("openai wire: reasoning_content becomes thinking_delta, not answer text", a
   }
 });
 
+
+test("DeepSeek compatible usage: hit and miss counters without cached_tokens are not billed twice", async () => {
+  const usage = { prompt_tokens: 12, prompt_cache_hit_tokens: 8, prompt_cache_miss_tokens: 4, completion_tokens: 3 };
+  await withServer([`data: ${JSON.stringify({choices:[{delta:{content:"ok"},finish_reason:"stop"}],usage})}\n\n`, "data: [DONE]\n\n"], async ([port]) => {
+    const events = await collect(providerFor(port));
+    assert.deepEqual(events.at(-1)?.message?.usage, {inputTokens:4,cacheReadTokens:8,outputTokens:3});
+  });
+});
+
+test("DeepSeek tool replay preserves exact reasoning but never crosses model/provider or enters plain chat", async () => {
+  const wire: {messages: {role:string; reasoning_content?:string}[]}[] = [];
+  const server = createServer(async (req,res) => {
+    const chunks = []; for await (const chunk of req) chunks.push(chunk);
+    wire.push(JSON.parse(Buffer.concat(chunks).toString()));
+    res.writeHead(200,{"content-type":"text/event-stream"});
+    res.end('data: {"choices":[{"delta":{"reasoning_content":"  saved trace\\n","content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
+  await new Promise<void>(r=>server.listen(0,"127.0.0.1",r));
+  try {
+    const baseUrl = "http://127.0.0.1:"+(server.address() as AddressInfo).port;
+    const tools = [{name:"Read",description:"read",inputSchema:{type:"object" as const}}];
+    const history = [userMessage("hi")];
+    for (const [id, model, withTools] of [["deepseek","a",true],["deepseek","a",true],["deepseek","b",true],["openai","a",true],["deepseek","a",false]] as const) {
+      const p = new OpenAIProvider({apiKey:"k",baseUrl,model,id});
+      for await (const ev of p.stream({system:"",model,tools:withTools?tools:[],messages:history,maxTokens:64})) {
+        if (wire.length===1 && ev.type==="done") history.push(ev.message);
+      }
+    }
+    assert.equal(wire[1]!.messages[1]!.reasoning_content,"  saved trace\n");
+    for (const req of wire.slice(2)) assert.equal(req.messages[1]!.reasoning_content,undefined);
+  } finally { await new Promise<void>(r=>server.close(()=>r())); }
+});

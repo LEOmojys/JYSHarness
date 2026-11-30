@@ -135,6 +135,16 @@ test("server: worktree endpoints create an isolated session", async () => {
     });
     assert.equal(bad.status, 400);
 
+    await writeFile(path.join(created.path, "unsaved.txt"), "keep");
+    const refused = await fetch(server.url + "api/worktrees", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "remove", path: created.path }),
+    });
+    assert.equal(refused.status, 400);
+    const state = await (await fetch(server.url + "api/state")).json();
+    assert.equal(state.sessionId, created.state.sessionId);
+    assert.ok(existsSync(path.join(created.path, "unsaved.txt")));
+
     const removed = await (
       await fetch(server.url + "api/worktrees", {
         method: "POST",

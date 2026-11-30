@@ -10,14 +10,15 @@
  *   4. execute tools (parallel read batches, serial write batches)
  *   5. stop hooks, then either continue or terminate
  */
-import { checkObservation, collectWriteGroup, pushMetaNote, readCacheHit } from "./toolSchedule.ts";
-import { preflight, pruneResult, recordObservation, recordToolResult, timingEvent, toolFeedback } from "./toolSchedule.ts";
+import { checkObservation, collectWriteGroup, pushMetaNote } from "./toolSchedule.ts";
+import { pruneResult, recordObservation, timingEvent, toolFeedback } from "./toolSchedule.ts";
 import { createHash } from "node:crypto";
 import type { AssistantMessage, Message, ToolResultBlock, ToolUseBlock, Usage } from "./types.ts";
 import { toolResultMessage } from "./types.ts";
 import { gateCall, toResultBlock } from "./gate.ts";
 import { mapWithLimit, stableKey } from "../util/async.ts";
 import { estimateTokens, type TokenCalibrator } from "../util/tokens.ts";
+import { projectModelHistory } from "../context/modelHistory.ts";
 import type { ToolHealth } from "./toolHealth.ts";
 import type { ModelProvider, ProviderError } from "../providers/types.ts";
 import { ProviderError as PE } from "../providers/types.ts";
@@ -29,7 +30,6 @@ import {
   splitForSummary,
   summaryBudgetChars,
   contextTokens,
-  needsSummary,
   summarizeTranscript,
   DEFAULT_COMPACTION,
   type CompactionConfig,
@@ -74,7 +74,7 @@ export interface QueryParams {
   toolHealth?: ToolHealth;
   /**
    * 每轮都会变、但**不该进系统提示**的上下文（日期、git 状态）。
-   * 请求时拼在最后一条 user 消息末尾，不写入转录 —— 这样缓存前缀不受影响。
+   * 从本轮用户消息传入，不写入转录，并在本轮工具循环中保持位置稳定。
    */
   ephemeralContext?: string;
   /** 估算器校准（会话级）：用真实 inputTokens 修正压缩阈值。 */
@@ -132,13 +132,9 @@ interface LoopState {
   recentCallResults: Map<string, { fingerprint: string; count: number }>;
   /** 验证命令族计数（git status/pytest 等），用于族级重复提示。 */
   commandFamilies: Map<string, number>;
-  /** 每次写工具成功后递增；只读结果缓存以此判断"期间有没有文件变过"。 */
-  writeEpoch: number;
-  readOnlyCache: Map<string, { epoch: number; content: string; isError: boolean }>;
   /** 连续多少个只读步骤没有产生任何写入。 */
   readOnlyStreak: number;
   readFiles: Map<string, { mtimeMs: number; size: number }>; // 已观察文件（先读后写）
-  familyChecks: Map<string, number>; testRuns: number; // 族级检查 / 测试计数
   budgetNudgeSent: boolean;
 }
 
@@ -179,10 +175,59 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
     totalOutput: 0,
     recentCallResults: new Map(),
     commandFamilies: new Map(),
-    writeEpoch: 0,
-    readOnlyCache: new Map(),
-    readOnlyStreak: 0, readFiles: new Map(), familyChecks: new Map(), testRuns: 0,
+    readOnlyStreak: 0, readFiles: new Map(),
     budgetNudgeSent: false };
+
+  const requestTools = params.tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+  const overheadTokens = estimateTokens(params.systemPrompt) + requestTools.reduce(
+    (sum, tool) => sum + estimateTokens(tool.name + tool.description + JSON.stringify(tool.inputSchema)), 0,
+  );
+  const budget = (messages: Message[]) => {
+    let tokens = overheadTokens + contextTokens(messages);
+    if (activeProvider.id === "deepseek" && requestTools.length) {
+      for (const m of messages) for (const b of m.content) {
+        if (b.type === "thinking" && b.deepseekToolModel === activeModel) tokens += estimateTokens(b.text);
+      }
+    }
+    return tokens;
+  };
+  const runtimeAnchor = params.messages.at(-1);
+  const prefixBudget = Math.min(compactionCfg.targetTokens, DEFAULT_COMPACTION.targetTokens);
+  // A query-local immutable view, never stored in the transcript. Keep the
+  // prefix unchanged across appends; reproject only on actual window pressure.
+  let frozen = new WeakMap<Message, Message>();
+  let projectedOnce = false;
+  const prepareMessages = (messages: Message[]) => {
+    // Rewriting old results invalidates the rest of a cached prefix. For
+    // DeepSeek, keep that prefix (and its evidence) when there is headroom.
+    // Keep the existing projection and hard overflow recovery under pressure.
+    if (activeProvider.id !== "deepseek") return withEphemeral(projectModelHistory(messages), params.ephemeralContext, runtimeAnchor);
+    let view = projectedOnce ? messages.map(m => frozen.get(m) ?? m) : messages;
+    // At the start of a query, shrink a long restored history before sending it.
+    // During the tool loop the provider has already cached this prefix. Keep
+    // appending until the soft limit actually requires reclaiming space.
+    const trigger = state.turnCount === 1 ? prefixBudget : compactionCfg.softLimit;
+    if (budget(view) >= trigger || state.lastInputTokens >= trigger) {
+      const projected = projectModelHistory(messages);
+      if (projected !== messages) {
+        frozen = new WeakMap();
+        for (let i = 0; i < messages.length; i++) if (messages[i] !== projected[i]) frozen.set(messages[i]!, projected[i]!);
+        projectedOnce = true;
+        view = projected;
+      }
+    }
+    return withEphemeral(view, params.ephemeralContext, runtimeAnchor);
+  };
+
+  let summaryUsage: Usage | undefined;
+  const summarize = (messages: Message[]) => {
+    summaryUsage = undefined;
+    return summarizeTranscript(activeProvider, activeModel, messages, {
+      maxChars: summaryBudgetChars(params.contextWindow),
+      signal: params.signal,
+      onUsage: (usage) => { summaryUsage = usage; },
+    });
+  };
 
   while (true) {
     if (params.signal.aborted) {
@@ -197,12 +242,13 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
     state.countedThisTurn = false;
     yield { type: "turn_start", turn: state.turnCount };
 
-    if (state.readOnlyStreak >= 3 && state.readOnlyStreak % 3 === 0) {
+    if (state.readOnlyStreak === 3) {
       pushMetaNote(
         state,
         params.onState,
         "You have spent " + state.readOnlyStreak + " consecutive steps only reading or checking. " +
-          "Stop inspecting: apply the change you already know is needed, then run the smallest relevant test once.",
+          "Batch independent lookups. If evidence is sufficient, complete the requested work; otherwise target the missing fact. " +
+          "Verify with the tools available; do not claim unrun tests passed.",
       );
     }
 
@@ -215,25 +261,22 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
         state,
         params.onState,
         "Budget notice: " + remainingTurns + " model turns remain. Batch independent reads/searches into one turn, " +
-          "do not repeat unchanged commands or tests, finish the current edit, run the smallest relevant verification, then report the result.",
+          "do not repeat unchanged checks. Finish the requested work and report what you could actually verify.",
       );
     }
 
     // ---------- 1. proactive compaction ----------
     // 每轮的固定开销：系统提示 + 工具定义。它们不进 messages，但真的占窗口。
     // 不算它们的话，4k 小窗口上光这两项就吃掉 46%，等到"消息超 75%"时其实早就爆了。
-    const overheadTokens =
-      estimateTokens(params.systemPrompt) +
-      params.tools.reduce(
-        (sum, t) => sum + estimateTokens(t.name + t.description + JSON.stringify(t.inputSchema)),
-        0,
-      );
-    const budget = (tokens: number) => tokens + overheadTokens;
+    let requestMessages = prepareMessages(state.messages);
 
     // L1 先免费减重；L3 摘要在 snip 之前跑（snip 会把要摘要的内容直接删掉）。
-    const compacted = compactCheap(state.messages, compactionCfg);
-    if (compacted.applied.length) {
+    const compacted = contextTokens(requestMessages) > compactionCfg.softLimit
+      ? compactCheap(state.messages, compactionCfg)
+      : undefined;
+    if (compacted?.applied.length) {
       state.messages = compacted.messages;
+      requestMessages = prepareMessages(state.messages);
       // onState 必须在 yield 之前：会话收到 compaction 事件时会用 this.messages
       // 写检查点。顺序反了就会把**压缩前**的数组写成检查点，重启后条数与内存对不上。
       try {
@@ -256,9 +299,10 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
     //   2. 上一轮**真实** inputTokens 已经超过 softLimit（估算偏低时的兜底）。
     // 估算值乘以校准系数：真实/估算的偏差在同一模型同一台机器上通常很稳定。
     const factor = params.calibrator?.factor() ?? 1;
-    const rawEstimate = budget(contextTokens(state.messages));
+    const rawEstimate = budget(requestMessages);
     let effective = Math.round(rawEstimate * factor);
     const actual = state.lastInputTokens;
+    let countedExactly = false;
 
     // 接近阈值时问服务商要精确值：这是唯一"真"的数，估算和校准都只是逼近它。
     // 只在 60%–阈值之间问一次，既不每轮都付一次网络往返，也不会在临界点上赌估算。
@@ -273,19 +317,20 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
         .countTokens({
           model: activeModel,
           system: params.systemPrompt,
-          messages: withEphemeral(state.messages, params.ephemeralContext),
-          tools: params.tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
+          messages: requestMessages,
+          tools: requestTools,
           maxTokens: state.maxTokensOverride ?? params.maxTokens,
           signal: params.signal,
         })
         .catch(() => null);
       if (typeof exact === "number" && exact > 0) {
         effective = exact;
+        countedExactly = true;
         // 精确值同时喂给校准器：以后没联网也能更准。
         params.calibrator?.record(rawEstimate, exact);
       }
     }
-    if (effective > compactionCfg.softLimit || (actual > 0 && actual > compactionCfg.softLimit)) {
+    if (effective > compactionCfg.softLimit || (!countedExactly && actual > compactionCfg.softLimit)) {
       const beforeSummary = contextTokens(state.messages);
       const pre = await runHooks(
         params.hooks?.PreCompact,
@@ -301,11 +346,9 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
       // 否则整段历史会被一条有损摘要替换掉，用户刚发的指令直接消失。
       const source = split.older.length ? split.older : [];
       const summary = source.length
-        ? await summarizeTranscript(activeProvider, activeModel, source, {
-            maxChars: summaryBudgetChars(params.contextWindow),
-            signal: params.signal,
-          })
+        ? await summarize(source)
         : null;
+      if (source.length && summaryUsage) yield recordUsage(state, summaryUsage);
       if (summary && split.older.length) {
         state.messages = applySummary(split, summary);
         try {
@@ -342,6 +385,7 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
           text: "context summary failed; fell back to dropping old turns",
         };
       }
+      requestMessages = prepareMessages(state.messages);
     }
 
     // ---------- 2. stream the model call ----------
@@ -351,16 +395,12 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
 
     while (true) {
       try {
-        state.lastEstimate = budget(contextTokens(state.messages));
+        state.lastEstimate = budget(requestMessages);
         const request = {
           model: activeModel,
           system: params.systemPrompt,
-          messages: withEphemeral(state.messages, params.ephemeralContext),
-          tools: params.tools.map((t) => ({
-            name: t.name,
-            description: t.description,
-            inputSchema: t.inputSchema,
-          })),
+          messages: requestMessages,
+          tools: requestTools,
           maxTokens: state.maxTokensOverride ?? params.maxTokens,
           temperature: params.temperature,
           signal: params.signal,
@@ -474,16 +514,12 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
               keepRecentMessages: keepRecent,
             });
             const split = splitForSummary(aggressive.messages, keepRecent);
-            const source = split.older.length ? split.older : aggressive.messages;
-            const summary = await summarizeTranscript(activeProvider, activeModel, source, {
-              maxChars: summaryBudgetChars(params.contextWindow),
-              signal: params.signal,
-            });
-            state.messages = summary
-              ? split.older.length
-                ? applySummary(split, summary)
-                : [summary]
-              : aggressive.messages;
+            const summary = split.older.length
+              ? await summarize(split.older)
+              : null;
+            if (split.older.length && summaryUsage) yield recordUsage(state, summaryUsage);
+            state.messages = summary ? applySummary(split, summary) : aggressive.messages;
+            requestMessages = prepareMessages(state.messages);
             state.hasAttemptedReactiveCompact = true;
             try {
               params.onState?.(state.messages);
@@ -547,18 +583,7 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
       const actualInput = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheCreationTokens ?? 0);
       state.lastInputTokens = actualInput;
       if (state.lastEstimate > 0) params.calibrator?.record(state.lastEstimate, actualInput);
-      state.totalInput += usage.inputTokens;
-      state.totalOutput += usage.outputTokens;
-      state.totalCacheRead += usage.cacheReadTokens ?? 0;
-      state.totalCacheCreation += usage.cacheCreationTokens ?? 0;
-      yield {
-        type: "usage",
-        usage,
-        totalInput: state.totalInput,
-        totalOutput: state.totalOutput,
-        cacheRead: state.totalCacheRead,
-        cacheCreation: state.totalCacheCreation,
-      };
+      yield recordUsage(state, usage);
       yield timingEvent(state);
     }
 
@@ -709,10 +734,11 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
           MAX_PARALLEL_TOOLS,
           async (call) => ({ call, outcome: await timedExecute(call, params, state) }),
         );
-        const byKey = new Map(outcomes.map((o) => [keyOf(o.call), o]));
+        const byCall = new Map(outcomes.map((o) => [o.call, o]));
 
         for (const call of batch.calls) {
-          const hit = byKey.get(keyOf(call));
+          const original = call.tool?.isReadOnly === true ? seen.get(keyOf(call)) ?? call : call;
+          const hit = byCall.get(original);
           const outcome = hit?.outcome ?? { result: { content: "internal: missing outcome", isError: true }, durationMs: 0 };
           const isDup = Boolean(hit && hit.call !== call);
           const result = isDup
@@ -806,19 +832,26 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
   }
 }
 
+function recordUsage(state: LoopState, usage: Usage): HarnessEvent {
+  state.totalInput += usage.inputTokens;
+  state.totalOutput += usage.outputTokens;
+  state.totalCacheRead += usage.cacheReadTokens ?? 0;
+  state.totalCacheCreation += usage.cacheCreationTokens ?? 0;
+  return {
+    type: "usage", usage, totalInput: state.totalInput, totalOutput: state.totalOutput,
+    cacheRead: state.totalCacheRead, cacheCreation: state.totalCacheCreation,
+  };
+}
+
 async function timedExecute(
   call: PreparedCall,
   params: QueryParams,
   state: LoopState,
 ): Promise<{ result: ToolResult; durationMs: number }> {
   const started = Date.now();
-  // 执行前三道闸：族级检查短路 → 先读后写 → 只读结果缓存（期间无写则结果不变）。
-  const gated = preflight(state, call);
-  if (gated) return { result: { content: gated }, durationMs: 0 };
+  // 编辑现有文件前，先确认模型已经读取当前版本。
   const blocked = await checkObservation(state, call, params.toolContext.cwd);
   if (blocked) return { result: { content: blocked, isError: true }, durationMs: 0 };
-  const cached = readCacheHit(state, call);
-  if (cached) return { result: { content: cached.content, isError: cached.isError }, durationMs: 0 };
   // 熔断：同一个工具连续失败多次后先歇一会。
   const shorted = params.toolHealth?.check(call.request.name);
   if (shorted) {
@@ -866,24 +899,27 @@ async function timedExecute(
 
   const feedback = toolFeedback(state, call, content, Boolean(result.isError));
   if (feedback) content += feedback;
-  recordToolResult(state, call, result.content, Boolean(result.isError));
-  await recordObservation(state, call, params.toolContext.cwd);
+  if (!result.isError) {
+    await recordObservation(state, call, params.toolContext.cwd);
+    if (call.request.name === "Grep" && params.preloadedToolMap.get("Grep") === call.tool) {
+      const observations = result.metadata?.observations as { path: string; mtimeMs: number; size: number }[] | undefined;
+      for (const observation of observations ?? []) state.readFiles.set(observation.path, observation);
+    }
+  }
   const durationMs = Date.now() - started; state.toolMs += durationMs; // 统一出口累加工具用时
   return { result: { ...result, content: pruneResult(content) }, durationMs };
 }
 
-/**
- * 把"本轮的易变上下文"拼到最后一条消息上（仅请求时，不落盘）。
- *
- * 为什么不放进 system：system 带 cache_control，一变则整条前缀（tools + system +
- * 全部消息）缓存作废；而 git 状态每个文件写操作都会变，等于每个动作都重写一遍缓存。
- * 拼在**新追加的**那条 user 消息上，前面的前缀就完全不受影响。
- */
-export function withEphemeral(messages: Message[], suffix?: string): Message[] {
+/** Attach runtime data once to the initiating request, keeping the prefix stable within a turn. */
+export function withEphemeral(messages: Message[], suffix?: string, anchor?: Message): Message[] {
   if (!suffix || messages.length === 0) return messages;
-  const last = messages[messages.length - 1];
-  if (last.role !== "user") return messages;
-  return [...messages.slice(0, -1), { ...last, content: [...last.content, { type: "text", text: suffix }] }];
+  const anchoredIndex = anchor?.role === "user" ? messages.indexOf(anchor) : -1;
+  const index = anchoredIndex >= 0 ? anchoredIndex : messages.length - 1;
+  const message = messages[index]!;
+  if (message.role !== "user") return messages;
+  const next = messages.slice();
+  next[index] = { ...message, content: [...message.content, { type: "text", text: suffix }] };
+  return next;
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {

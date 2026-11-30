@@ -207,9 +207,7 @@ test("agent loop: unchanged repeated calls and near-budget runs get a convergenc
   const toolEnds = events.filter((event) => event.type === "tool_end");
   assert.equal(toolEnds.length, 3);
   assert.equal(session.stats.steps, 3);
-  // 第二次相同的只读调用就命中缓存：期间没有任何写操作，结果必然相同。
-  assert.match(toolEnds[1]!.result.content, /Cached: no file changed/);
-  assert.match(toolEnds[2]!.result.content, /Cached: no file changed/);
+  assert.match(toolEnds[2]!.result.content, /Do not repeat it again unchanged/);
   assert.ok(
     session.messages.some((message) => message.isMeta && message.content.some((block) => block.type === "text" && block.text.includes("Budget notice"))),
     "near-budget convergence note should enter the next model context",
@@ -269,7 +267,7 @@ test("scheduling: writes to different files run together, writes to one file sta
   assert.equal(await readFile(path.join(root, "c.txt"), "utf8"), "C2", "same file must apply in order");
 });
 
-test("scheduling: a write invalidates cached read results", async () => {
+test("scheduling: repeated reads still execute and preserve tool metadata", async () => {
   const root = await tempWorkspace();
   await writeFile(path.join(root, "value.txt"), "first", "utf8");
   const read = { name: "Read", input: { file_path: "value.txt" } };
@@ -282,10 +280,10 @@ test("scheduling: a write invalidates cached read results", async () => {
   ];
   const { session } = await makeSession(root, turns);
   const events = await collect(session.send("go", new AbortController().signal));
-  const results = events.filter((event) => event.type === "tool_end").map((event) => event.result.content);
-  assert.match(results[1]!, /Cached: no file changed/);
-  assert.ok(!/Cached/.test(results[3]!), "a write must invalidate the cache");
-  assert.match(results[3]!, /second/);
+  const results = events.filter((event) => event.type === "tool_end").map((event) => event.result);
+  assert.match(results[1]!.content, /first/);
+  assert.equal(results[1]!.metadata?.lines, 1);
+  assert.match(results[3]!.content, /second/);
 });
 
 test("scheduling: read-only streak asks the model to stop inspecting", async () => {
@@ -310,7 +308,7 @@ test("scheduling: read-only streak asks the model to stop inspecting", async () 
 });
 
 test("scheduling: verification command families are normalised", async () => {
-  const { commandFamily, noteFamilyRepeat, CACHEABLE_READ_TOOLS } = await import("../src/core/toolSchedule.ts");
+  const { commandFamily, noteFamilyRepeat } = await import("../src/core/toolSchedule.ts");
   assert.equal(commandFamily("Bash", { command: "git status --short" }), "git:status");
   assert.equal(commandFamily("Bash", { command: "git --no-pager diff HEAD" }), "git:diff");
   assert.equal(commandFamily("Bash", { command: ".venv/Scripts/python.exe -m pytest -q" }), "pytest");
@@ -318,7 +316,6 @@ test("scheduling: verification command families are normalised", async () => {
   const tracker = { recentCallResults: new Map(), commandFamilies: new Map() };
   assert.equal(noteFamilyRepeat(tracker, "git:status"), "");
   assert.match(noteFamilyRepeat(tracker, "git:status"), /already ran a git:status/);
-  assert.ok(CACHEABLE_READ_TOOLS.has("Bash"));
 });
 
 test("scheduling: editing an unread file is blocked, reading then editing works", async () => {
@@ -514,4 +511,78 @@ test("PreToolUse hook can block a call end-to-end", async () => {
   assert.ok(toolEnd && toolEnd.type === "tool_end");
   assert.equal(toolEnd.result.isError, true);
   assert.match(toolEnd.result.content, /Blocked by PreToolUse hook/);
+});
+
+
+test("scheduling: distinct commands in the same git family each execute", async () => {
+  const root = await tempWorkspace();
+  const turns: MockTurn[] = [
+    { toolCalls: [{ name: "Bash", input: { command: "git config --list" } }] },
+    { toolCalls: [{ name: "Bash", input: { command: "git config --list --show-origin" } }] },
+    { text: "done", stopReason: "end_turn" },
+  ];
+  const { session } = await makeSession(root, turns);
+  const events = await collect(session.send("check git config", new AbortController().signal));
+  const results = events.filter((event) => event.type === "tool_end");
+  assert.equal(results.length, 2);
+  for (const event of results) assert.match(event.result.content, /exit_code/);
+});
+
+
+test("scheduling: a Grep context read permits editing without an extra model round", async () => {
+  const root = await tempWorkspace();
+  const file = path.join(root, "context.ts");
+  await writeFile(file, "const before = 1;\nconst after = 2;\n", "utf8");
+  const edit = { name: "Edit", input: { file_path: "context.ts", old_string: "const after = 2;", new_string: "const after = 3;" } };
+  const { session } = await makeSession(root, [
+    { toolCalls: [{ name: "Grep", input: { pattern: "before", path: "context.ts" } }] },
+    { toolCalls: [edit] },
+    { toolCalls: [{ name: "Grep", input: { pattern: "before", path: "context.ts", max_results: 3 } }] },
+    { toolCalls: [edit] },
+    { text: "done" },
+  ]);
+  const events = await collect(session.send("update after", new AbortController().signal));
+  const results = events.filter(event => event.type === "tool_end");
+  assert.equal(results[1]?.result.isError, true);
+  assert.match(results[2]?.result.content ?? "", /2\tconst after = 2;/);
+  assert.ok(!results[3]?.result.isError);
+  assert.match(await readFile(file, "utf8"), /const after = 3;/);
+});
+
+
+test("scheduling: multiple exact edits commit together and a failed later edit leaves the file intact", async () => {
+  const root = await tempWorkspace();
+  const file = path.join(root, "multi.ts");
+  await writeFile(file, "const first = 1;\r\nconst second = 2;\r\n", "utf8");
+  const { session } = await makeSession(root, [
+    { toolCalls: [{ name: "Read", input: { file_path: "multi.ts" } }] },
+    { toolCalls: [{ name: "Edit", input: { file_path: "multi.ts", edits: [
+      { old_string: "const first = 1;", new_string: "const first = 10;" },
+      { old_string: "missing", new_string: "bad" },
+    ] } }] },
+    { toolCalls: [{ name: "Edit", input: { file_path: "multi.ts", edits: [
+      { old_string: "const first = 1;", new_string: "const first = 10;" },
+      { old_string: "const second = 2;", new_string: "const second = 20;" },
+    ] } }] },
+    { text: "done" },
+  ]);
+  const events = await collect(session.send("update two values", new AbortController().signal));
+  const results = events.filter(event => event.type === "tool_end");
+  assert.match(results[1]?.result.content ?? "", /Edit 2: old_string not found/);
+  assert.equal(results[2]?.result.metadata?.replacements, 2);
+  assert.equal(await readFile(file, "utf8"), "const first = 10;\r\nconst second = 20;\r\n");
+});
+
+test("read-only investigation gets one evidence-based nudge per uninterrupted streak", async () => {
+  const root = await tempWorkspace();
+  await writeFile(path.join(root, "target.txt"), "a\nb\nc\nd\ne\nf\ng\n");
+  const turns: MockTurn[] = Array.from({length:7}, (_, i) => ({toolCalls:[{name:"Read",input:{file_path:"target.txt",offset:i+1,limit:1}}]}));
+  turns.push({text:"report only"});
+  const {session} = await makeSession(root,turns,{maxTurns:16});
+  await collect(session.send("Investigate, do not edit any files.", new AbortController().signal));
+  const nudges = session.messages.filter(m=>m.isMeta).flatMap(m=>m.content)
+    .filter(b=>b.type==="text").map(b=>b.text).filter(s=>s.includes("consecutive steps"));
+  assert.equal(nudges.length,1);
+  assert.match(nudges[0]!,/tools available/);
+  assert.doesNotMatch(nudges[0]!,/apply the change|run the smallest relevant test/);
 });

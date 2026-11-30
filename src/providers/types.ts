@@ -29,7 +29,7 @@ export type StreamEvent =
   /**
    * 推理流（DeepSeek 的 reasoning_content / Anthropic 的 thinking_delta）。
    *
-   * 只是**展示用**：它不进 transcript、不进下一轮请求、也不计入上下文估算。
+   * 用于实时展示；是否保留并在工具轮次回传由对应 provider 的消息协议决定。
    * 以前这类内容被直接丢弃，用户看到的是"模型沉默了几秒就出结果"。
    */
   | { type: "thinking_delta"; text: string }

@@ -38,6 +38,7 @@ export interface TaskResult {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  cacheCreationTokens: number;
   usd: number;
   error?: string;
 }
@@ -54,6 +55,8 @@ export interface BenchReport {
     avgTurns: number;
     avgToolCalls: number;
     tokensPerSuccess: number;
+    totalTokens: number;
+    totalTokensPerSuccess: number;
     usdPerSuccess: number;
     msPerSuccess: number;
     totalUsd: number;
@@ -73,23 +76,37 @@ function scriptFor(task: BenchTask): unknown[] {
     case "fix-multi-file":
       return [
         { text: "", toolCalls: [{ name: "Glob", input: { pattern: "src/*.js" } }] },
-        { text: "", toolCalls: [{ name: "Edit", input: { file_path: "src/add.js", old_string: "a - b", new_string: "a + b" } }] },
-        { text: "", toolCalls: [{ name: "Edit", input: { file_path: "src/mul.js", old_string: "a + b", new_string: "a * b" } }] },
+        { text: "", toolCalls: [
+          { name: "Read", input: { file_path: "src/add.js" } },
+          { name: "Read", input: { file_path: "src/mul.js" } },
+        ] },
+        { text: "", toolCalls: [
+          { name: "Edit", input: { file_path: "src/add.js", old_string: "a - b", new_string: "a + b" } },
+          { name: "Edit", input: { file_path: "src/mul.js", old_string: "a + b", new_string: "a * b" } },
+        ] },
         { text: "", toolCalls: [{ name: "Bash", input: { command: "npm test", description: "run tests" } }] },
         { text: "两个都修好了" },
       ];
     case "rename-symbol":
       return [
         { text: "", toolCalls: [{ name: "Grep", input: { pattern: "calcTotal" } }] },
-        { text: "", toolCalls: [{ name: "Edit", input: { file_path: "src/total.js", old_string: "calcTotal", new_string: "computeTotal", replace_all: true } }] },
-        { text: "", toolCalls: [{ name: "Edit", input: { file_path: "src/report.js", old_string: "calcTotal", new_string: "computeTotal", replace_all: true } }] },
-        { text: "", toolCalls: [{ name: "Edit", input: { file_path: "src/index.js", old_string: "calcTotal", new_string: "computeTotal", replace_all: true } }] },
+        { text: "", toolCalls: [
+          { name: "Read", input: { file_path: "src/total.js" } },
+          { name: "Read", input: { file_path: "src/report.js" } },
+          { name: "Read", input: { file_path: "src/index.js" } },
+        ] },
+        { text: "", toolCalls: [
+          { name: "Edit", input: { file_path: "src/total.js", old_string: "calcTotal", new_string: "computeTotal", replace_all: true } },
+          { name: "Edit", input: { file_path: "src/report.js", old_string: "calcTotal", new_string: "computeTotal", replace_all: true } },
+          { name: "Edit", input: { file_path: "src/index.js", old_string: "calcTotal", new_string: "computeTotal", replace_all: true } },
+        ] },
         { text: "", toolCalls: [{ name: "Bash", input: { command: "npm test", description: "run tests" } }] },
         { text: "重命名完成" },
       ];
     case "needle-in-large-file":
       return [
         { text: "", toolCalls: [{ name: "Grep", input: { pattern: "LIMIT" } }] },
+        { text: "", toolCalls: [{ name: "Read", input: { file_path: "src/config.js", offset: 1, limit: 8 } }] },
         { text: "", toolCalls: [{ name: "Edit", input: { file_path: "src/config.js", old_string: "export const LIMIT = 10;", new_string: "export const LIMIT = 25;" } }] },
         { text: "", toolCalls: [{ name: "Bash", input: { command: "npm test", description: "run tests" } }] },
         { text: "改好了" },
@@ -206,6 +223,7 @@ export async function runBench(opts: {
       inputTokens: session.stats.inputTokens,
       outputTokens: session.stats.outputTokens,
       cacheReadTokens: session.stats.cacheReadTokens ?? 0,
+      cacheCreationTokens: session.stats.cacheCreationTokens ?? 0,
       usd: cost.totalUsd,
       error,
     });
@@ -224,6 +242,7 @@ export async function runBench(opts: {
   const passed = results.filter((r) => r.ok);
   const sum = (arr: TaskResult[], f: (r: TaskResult) => number) => arr.reduce((acc, r) => acc + f(r), 0);
   const denom = Math.max(1, passed.length);
+  const totalTokens = sum(results, (r) => r.inputTokens + r.outputTokens + r.cacheReadTokens + r.cacheCreationTokens);
   const report: BenchReport = {
     mode: opts.mode,
     model,
@@ -236,6 +255,8 @@ export async function runBench(opts: {
       avgTurns: sum(results, (r) => r.turns) / Math.max(1, results.length),
       avgToolCalls: sum(results, (r) => r.toolCalls) / Math.max(1, results.length),
       tokensPerSuccess: sum(passed, (r) => r.inputTokens + r.outputTokens) / denom,
+      totalTokens,
+      totalTokensPerSuccess: passed.length ? totalTokens / passed.length : 0,
       usdPerSuccess: sum(passed, (r) => r.usd) / denom,
       msPerSuccess: sum(passed, (r) => r.ms) / denom,
       totalUsd: sum(results, (r) => r.usd),
@@ -283,7 +304,7 @@ export function toMarkdown(report: BenchReport): string {
       (r.ok ? "✅" : "❌") +
       " | `" + r.id + "` | " +
       r.measures +
-      " | " + r.ms + " | " + r.turns + " | " + r.toolCalls + " | " + (r.inputTokens + r.outputTokens) + " | $" + r.usd.toFixed(4) + " |",
+      " | " + r.ms + " | " + r.turns + " | " + r.toolCalls + " | " + r.inputTokens + " | " + r.cacheReadTokens + " | " + r.cacheCreationTokens + " | " + r.outputTokens + " | $" + r.usd.toFixed(4) + " |",
   );
   return [
     "# 基准报告（" + report.mode + " / " + report.model + "）",
@@ -297,15 +318,17 @@ export function toMarkdown(report: BenchReport): string {
     "| pass@" + report.summary.tasks + " | **" + (report.summary.passRate * 100).toFixed(0) + "%** (" + report.summary.passed + "/" + report.summary.tasks + ") |",
     "| 平均轮次 | " + report.summary.avgTurns.toFixed(2) + " |",
     "| 平均工具调用 | " + report.summary.avgToolCalls.toFixed(2) + " |",
-    "| 每个成功任务 token | " + Math.round(report.summary.tokensPerSuccess) + " |",
+    "| 成功任务平均未缓存输入及输出 token | " + Math.round(report.summary.tokensPerSuccess) + " |",
+    "| 全部任务累计 token（含缓存） | " + report.summary.totalTokens + " |",
+    "| 全部任务累计 token / 成功数 | " + (report.summary.passed ? Math.round(report.summary.totalTokensPerSuccess) : "—") + " |",
     "| 每个成功任务成本 | $" + report.summary.usdPerSuccess.toFixed(4) + " |",
     "| 每个成功任务耗时 | " + Math.round(report.summary.msPerSuccess) + " ms |",
     "| 总成本 | $" + report.summary.totalUsd.toFixed(4) + " |",
     "",
     "## 逐任务",
     "",
-    "| 结果 | 任务 | 度量什么 | 耗时ms | 轮次 | 工具调用 | tokens | 成本 |",
-    "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    "| 结果 | 任务 | 度量什么 | 耗时ms | 轮次 | 工具调用 | 未缓存输入 | 缓存读 | 缓存写 | 输出 | 成本 |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ...rows,
     "",
   ].join(NL);
@@ -379,6 +402,7 @@ async function runExternalTask(task: BenchTask, root: string, cmdTemplate: strin
     inputTokens: 0,
     outputTokens: 0,
     cacheReadTokens: 0,
+    cacheCreationTokens: 0,
     usd: 0,
     error: error ?? (exitCode !== 0 ? "exit " + exitCode : undefined),
   };

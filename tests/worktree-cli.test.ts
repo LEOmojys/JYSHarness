@@ -63,3 +63,15 @@ for (const exitCode of [0, 1]) {
     }
   });
 }
+
+test("rebase resolves the task branch even when the main directory has the same name", async t => {
+  const { dir, git } = fixture(t, false);
+  const name = path.basename(dir);
+  const original = git("rev-parse", "main");
+  assert.equal(await runWorktree(["rebase", name, "--onto", "task"], dir), 1);
+  assert.equal(git("rev-parse", "main"), original);
+  assert.equal(await runWorktree(["create", name], dir), 0);
+  assert.equal(await runWorktree(["rebase", name, "--onto", "task"], dir), 0);
+  assert.equal(git("rev-parse", "jys/" + name), git("rev-parse", "task"));
+  assert.equal(git("rev-parse", "main"), original);
+});

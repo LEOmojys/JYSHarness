@@ -24,7 +24,7 @@ export function estimateMessagesTokens(
   let total = 0;
   for (const m of messages) {
     for (const b of m.content) {
-      // thinking 不会发给模型，所以不计入上下文占用
+      // Base estimate excludes display-only reasoning. queryLoop adds any model-specific replay.
       if (b.type === "thinking") continue;
       if (b.type === "text") total += estimateTokens(b.text ?? "");
       else if (b.type === "tool_result") total += estimateTokens(b.content ?? "");

@@ -31,10 +31,11 @@ export type ImageBlock = {
 };
 
 /** 推理过程（DeepSeek 的 reasoning_content / Anthropic 的 thinking）。
- *  只用于展示：**不发回模型、不计入上下文估算**，但会保留在转录里（刷新后仍能看到）。 */
+ *  默认只展示；同一 DeepSeek 模型的工具请求可回传带来源标识的原始内容。 */
 export interface ThinkingBlock {
   type: "thinking";
   text: string;
+  deepseekToolModel?: string;
 }
 
 export type ContentBlock = TextBlock | ToolUseBlock | ToolResultBlock | ImageBlock | ThinkingBlock;

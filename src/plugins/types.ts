@@ -86,7 +86,7 @@ export interface PluginLoadResult {
   skills: SkillContribution[];
   promptSections: string[];
   hooks: Partial<Record<HookEvent, HookDefinition[]>>;
-  errors: { plugin: string; message: string }[];
+  errors: { plugin: string; dir: string; message: string }[];
   /** v2：每个插件的运行时贡献（路由/面板/命令/UI 资产目录） */
   runtimes: PluginRuntime[];
   /** 加载期告警（重名工具、无效注册等），以前只写进日志 */

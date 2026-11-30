@@ -8,6 +8,7 @@ import type { PermissionDecision } from "../permissions/engine.ts";
 
 const IGNORED_DIRS = new Set([".git", "node_modules", "dist", "build", ".harness", ".next", "target", "__pycache__"]);
 const MAX_READ_LINES = 2000;
+const DEFAULT_READ_CHARS = 8_000;
 let tmpSeq = 0;
 
 /**
@@ -50,7 +51,7 @@ export const ReadTool: Tool = {
     properties: {
       file_path: { type: "string", description: "Absolute or workspace-relative path." },
       offset: { type: "number", description: "1-based first line to return." },
-      limit: { type: "number", description: "Maximum number of lines (default 2000)." },
+      limit: { type: "number", description: "Maximum lines. Without a limit, returns a page (~8k characters); continue at the reported offset." },
     },
     required: ["file_path"],
   },
@@ -68,9 +69,11 @@ export const ReadTool: Tool = {
     }
     const offset = Math.max(1, num(input, "offset", 1));
     const limit = Math.max(1, num(input, "limit", MAX_READ_LINES));
+    // Default paged reads and explicit line windows must not share a cache entry.
+    const cacheLimit = input.limit === undefined ? 0 : limit;
 
     // 同一文件 + 同样的窗口 + 同样的 mtime/size 才算命中，改过就重读。
-    const cached = lookupRead(abs, offset, limit, info.mtimeMs, info.size);
+    const cached = lookupRead(abs, offset, cacheLimit, info.mtimeMs, info.size);
     if (cached) {
       return { content: cached.content, metadata: { lines: cached.total, cached: true } };
     }
@@ -79,15 +82,22 @@ export const ReadTool: Tool = {
     const lines = text.split("\n").map((line) => line.replace(/\r$/, ""));
     const total = lines.length;
     const start = Math.min(offset, total);
-    const end = Math.min(start + limit - 1, total);
+    let end = Math.min(start + limit - 1, total);
     const out: string[] = [];
+    let chars = 0;
     for (let i = start; i <= end; i++) {
-      out.push(String(i).padStart(6, " ") + "\t" + lines[i - 1]);
+      const line = i + "\t" + lines[i - 1];
+      if (cacheLimit === 0 && out.length && chars + line.length > DEFAULT_READ_CHARS) {
+        end = i - 1;
+        break;
+      }
+      out.push(line);
+      chars += line.length + 1;
     }
     const header = "<file path=\"" + abs + "\" lines=" + start + "-" + end + " of " + total + ">";
     const footer = end < total ? "</file>\n(truncated: " + (total - end) + " more lines; continue with offset=" + (end + 1) + ")" : "</file>";
     const content = header + "\n" + out.join("\n") + "\n" + footer;
-    storeRead({ path: abs, offset, limit, mtimeMs: info.mtimeMs, size: info.size, total, content });
+    storeRead({ path: abs, offset, limit: cacheLimit, mtimeMs: info.mtimeMs, size: info.size, total, content });
     return { content, metadata: { lines: total } };
   },
 };
@@ -124,8 +134,8 @@ export const WriteTool: Tool = {
 export const EditTool: Tool = {
   name: "Edit",
   description:
-    "Replace an exact string in a file. old_string must be unique unless replace_all is true. " +
-    "Read the file first. Returned snippet shows the changed region.",
+    "Replace exact strings in a file. Use edits for several replacements in the same file, applied in order as one write. " +
+    "Each old_string must be unique unless replace_all is true. Inspect the file first.",
   inputSchema: {
     type: "object",
     properties: {
@@ -133,17 +143,31 @@ export const EditTool: Tool = {
       old_string: { type: "string" },
       new_string: { type: "string" },
       replace_all: { type: "boolean" },
+      edits: { type: "array", description: "Ordered exact replacements. Use instead of the top-level strings.", items: {
+        type: "object", properties: { old_string: { type: "string" }, new_string: { type: "string" }, replace_all: { type: "boolean" } },
+        required: ["old_string", "new_string"],
+      } },
     },
-    required: ["file_path", "old_string", "new_string"],
+    required: ["file_path"],
   },
   isReadOnly: false,
   isDestructive: true,
   isConcurrencySafe: () => false,
   toolCheck: (input, ctx) => pathCheck(input, ctx, "write"),
   validate(input) {
-    const oldStr = str(input, "old_string");
-    if (oldStr === "") return "old_string must not be empty";
-    if (oldStr === str(input, "new_string")) return "old_string and new_string are identical";
+    const edits = input.edits;
+    if (edits !== undefined && (!Array.isArray(edits) || edits.length < 1 || edits.length > 12 ||
+        "old_string" in input || "new_string" in input || "replace_all" in input)) {
+      return "Provide 1–12 edits or one top-level replacement, without mixing the two forms";
+    }
+    for (const edit of editOperations(input)) {
+      if (!edit || typeof edit !== "object" || Array.isArray(edit) || typeof edit.old_string !== "string" ||
+          !edit.old_string || typeof edit.new_string !== "string" ||
+          (edit.replace_all !== undefined && typeof edit.replace_all !== "boolean")) {
+        return "Each edit needs a nonempty old_string, a new_string, and optional boolean replace_all";
+      }
+      if (edit.old_string === edit.new_string) return "old_string and new_string are identical";
+    }
     return null;
   },
   async call(input, ctx) {
@@ -156,9 +180,6 @@ export const EditTool: Tool = {
     if (info.size > 5_000_000) {
       return { content: "Error: file too large (" + info.size + " bytes); edit only works on files under 5MB.", isError: true };
     }
-    const oldStr = str(input, "old_string");
-    const newStr = str(input, "new_string");
-    const replaceAll = bool(input, "replace_all", false);
     const rawText = await readFile(abs, "utf8").catch(() => null);
     if (rawText === null) return { content: "Error: file not found: " + abs, isError: true };
     // BOM 必须单独处理：Read 展示时剥掉了它，模型照着输出去构造 old_string，
@@ -170,48 +191,52 @@ export const EditTool: Tool = {
     const hasCrLf = original.includes("\r\n");
     const mixedEol = hasCrLf && /(^|[^\r])\n/.test(original);
     const eol = hasCrLf ? "\r\n" : "\n";
-    const matchOld = mixedEol ? oldStr : oldStr.replace(/\r?\n/g, eol);
-    const replacement = mixedEol ? newStr : newStr.replace(/\r?\n/g, eol);
-    if (!matchOld || matchOld === replacement) {
-      return { content: "Error: old_string must be nonempty and differ from new_string after newline matching.", isError: true };
+    const operations = editOperations(input);
+    let updated = original;
+    let total = 0;
+    const snippets: string[] = [];
+    for (const [index, edit] of operations.entries()) {
+      const oldStr = str(edit, "old_string");
+      const newStr = str(edit, "new_string");
+      const matchOld = mixedEol ? oldStr : oldStr.replace(/\r?\n/g, eol);
+      const replacement = mixedEol ? newStr : newStr.replace(/\r?\n/g, eol);
+      const label = operations.length > 1 ? "Edit " + (index + 1) + ": " : "";
+      if (!matchOld || matchOld === replacement) {
+        return { content: "Error: " + label + "old_string must be nonempty and differ from new_string after newline matching.", isError: true };
+      }
+      const firstIdx = updated.indexOf(matchOld);
+      if (firstIdx === -1) {
+        return {
+          content: "Error: " + label + "old_string not found in " + abs + ". " + nearestHint(updated, oldStr) +
+            " Match exactly (including indentation); use Read with offset/limit on that region.",
+          isError: true,
+        };
+      }
+      let count = 1;
+      for (let i = updated.indexOf(matchOld, firstIdx + matchOld.length); i !== -1; i = updated.indexOf(matchOld, i + matchOld.length)) count++;
+      if (count > 1 && !bool(edit, "replace_all", false)) {
+        return { content: "Error: " + label + "old_string appears " + count + " times. Add more context, or set replace_all=true.", isError: true };
+      }
+      const lineNo = updated.slice(0, firstIdx).split("\n").length;
+      updated = updated.split(matchOld).join(replacement);
+      total += count;
+      const start = Math.max(0, lineNo - 3);
+      const nearby = updated.split("\n").slice(start, lineNo + 3);
+      snippets.push(label + "around line " + lineNo + ":\n" +
+        nearby.map((line, i) => String(start + i + 1).padStart(5) + "\t" + line).join("\n"));
     }
-
-    let count = 0;
-    let idx = original.indexOf(matchOld);
-    const firstIdx = idx;
-    while (idx !== -1) {
-      count++;
-      idx = original.indexOf(matchOld, idx + matchOld.length);
-    }
-    if (count === 0) {
-      return {
-        content:
-          "Error: old_string not found in " + abs + ". " + nearestHint(original, oldStr) +
-          " Match exactly (including indentation); use Read with offset/limit on that region.",
-        isError: true,
-      };
-    }
-    if (count > 1 && !replaceAll) {
-      return { content: "Error: old_string appears " + count + " times. Add more context, or set replace_all=true.", isError: true };
-    }
-    const updated = replaceAll
-      ? original.split(matchOld).join(replacement)
-      : original.slice(0, firstIdx) + replacement + original.slice(firstIdx + matchOld.length);
     ctx.checkpoints?.record(abs);
-    // BOM 原样还回去：剥掉是给匹配用的，不该改文件编码。
     await writeFileAtomic(abs, hadBom ? "\uFEFF" + updated : updated);
-
-    const changeStart = firstIdx;
-    const lineNo = original.slice(0, changeStart).split("\n").length;
-    const snippetLines = updated.split("\n").slice(Math.max(0, lineNo - 3), lineNo + 3);
     return {
-      content:
-        "Updated " + abs + " (" + count + " replacement" + (count > 1 ? "s" : "") + ") around line " + lineNo + ":\n" +
-        snippetLines.map((l, i) => String(Math.max(1, lineNo - 2) + i).padStart(5) + "\t" + l).join("\n"),
-      metadata: { replacements: count },
+      content: "Updated " + abs + " (" + total + " replacement" + (total > 1 ? "s" : "") + ") " + snippets.join("\n\n"),
+      metadata: { replacements: total },
     };
   },
 };
+
+function editOperations(input: Record<string, unknown>): Record<string, unknown>[] {
+  return Array.isArray(input.edits) ? input.edits : [input];
+}
 
 /** old_string 没命中时，指出原文件里最接近的那一行，省掉一次“整文件重读”。 */
 function nearestHint(original: string, oldStr: string): string {
@@ -312,7 +337,7 @@ export const GrepTool: Tool = {
   name: "Grep",
   description:
     "Search file contents with a regular expression. Returns matching lines with file:line. " +
-    "Prefer this over shell grep/findstr: it is faster and returns structured locations.",
+    "Set max_results to 8 or fewer to include surrounding lines and inspect a target for editing in one call.",
   inputSchema: {
     type: "object",
     properties: {
@@ -320,6 +345,7 @@ export const GrepTool: Tool = {
       path: { type: "string" },
       include: { type: "string", description: "Glob filter such as *.ts" },
       max_results: { type: "number" },
+      context: { type: "number", description: "Surrounding lines per match (0–40). Defaults to 8 for max_results ≤ 8 and 0 otherwise." },
       ignore_case: { type: "boolean", description: "Case-insensitive match (default false)." },
     },
     required: ["pattern"],
@@ -339,6 +365,8 @@ export const GrepTool: Tool = {
     const base = realResolve(rawBase ? (path.isAbsolute(rawBase) ? rawBase : path.resolve(ctx.cwd, rawBase)) : ctx.workspaceRoot);
     const include = str(input, "include");
     const maxResults = num(input, "max_results", 100);
+    const defaultContext = maxResults > 0 && maxResults <= 8 ? 8 : 0;
+    const context = Math.min(40, Math.max(0, Math.floor(num(input, "context", defaultContext))));
     const files: string[] = [];
     // grep 的 path 允许是文件（模型经常这么用），此时不要递归整个目录。
     let isFileTarget = false;
@@ -355,28 +383,61 @@ export const GrepTool: Tool = {
       ? new RegExp("^" + include.replace(/[.+^$\(\)|\\]/g, "\\$&").replace(/\*/g, ".*") + "$")
       : null;
     const hits: string[] = [];
+    const excerpts: string[] = [];
+    const observations: { path: string; mtimeMs: number; size: number }[] = [];
+    let usedChars = 0;
+    let omitted = false;
     for (const file of files) {
       if (hits.length >= maxResults) break;
       if (includeRe && !includeRe.test(path.basename(file))) continue;
       let text: string;
+      let st;
       try {
-        const st = await stat(file);
+        st = await stat(file);
         if (st.size > 2_000_000) continue;
         text = await readFile(file, "utf8");
       } catch {
         continue;
       }
       const lines = text.split("\n");
+      const matches: number[] = [];
+      const rel = isInside(ctx.workspaceRoot, file) ? path.relative(ctx.workspaceRoot, file).split(path.sep).join("/") : file;
       for (let i = 0; i < lines.length && hits.length < maxResults; i++) {
         if (re.test(lines[i])) {
-          const rel = isInside(ctx.workspaceRoot, file) ? path.relative(ctx.workspaceRoot, file).split(path.sep).join("/") : file;
+          matches.push(i);
           hits.push(rel + ":" + (i + 1) + ": " + lines[i].slice(0, 240));
         }
       }
+      if (!context || !matches.length) continue;
+      let lastLine = -1;
+      const shown: string[] = [];
+      for (const match of matches) {
+        const start = Math.max(0, match - context, lastLine + 1);
+        const end = Math.min(lines.length - 1, match + context);
+        if (end < start) continue;
+        if (start > lastLine + 1 && shown.length) shown.push("...");
+        for (let i = start; i <= end; i++) {
+          const body = lines[i]!.replace(/\r$/, "");
+          shown.push((i + 1) + "\t" + (body.length > 400 ? body.slice(0, 400) + " [line shortened]" : body));
+        }
+        lastLine = end;
+      }
+      const excerpt = rel + ":\n" + shown.join("\n");
+      if (usedChars + excerpt.length > 14_000) {
+        omitted = true;
+        continue;
+      }
+      usedChars += excerpt.length + 2;
+      excerpts.push(excerpt);
+      // Register the pre-read stamp only for files whose excerpt is included.
+      observations.push({ path: path.resolve(file), mtimeMs: st.mtimeMs, size: st.size });
     }
+    const content = hits.length ? hits.join("\n") : "No matches for /" + source + "/ under " + base;
     return {
-      content: hits.length ? hits.join("\n") : "No matches for /" + source + "/ under " + base,
-      metadata: { count: hits.length },
+      content: context && hits.length
+        ? [...excerpts, ...(omitted ? ["[Some match context omitted. Narrow path or max_results, or use Read.]"] : [])].join("\n\n")
+        : content,
+      metadata: { count: hits.length, observations },
     };
   },
 };

@@ -5,9 +5,7 @@
  * 不同文件的 Edit/Write 彼此独立，可以一起跑；同文件必须保序；Bash 这类
  * 无法判定目标的调用永远单独执行。
  *
- * 另外承担两类"减少空转"的记账：
- *   1. 只读结果缓存——期间没有写操作时，同一调用不可能产生不同结果；
- *   2. 重复调用与验证命令族提示——git status/pytest 反复跑是最典型的浪费。
+ * 重复工具调用和验证命令只提供提示，执行结果始终来自工具本身。
  */
 import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
@@ -64,9 +62,6 @@ export interface RepeatTracker {
   commandFamilies: Map<string, number>;
 }
 
-/** 可以把结果缓存到"下一次写操作"为止的只读工具。 */
-export const CACHEABLE_READ_TOOLS = new Set(["Bash", "Read", "Grep", "Glob"]);
-
 /**
  * 只读验证命令的"族"：git status / git diff 参数千变万化，但它们是同一件事。
  * 族级计数才能识别"反复确认工作区"这类循环，精确命令比较会被 --short 之类绕过。
@@ -89,7 +84,7 @@ export function noteFamilyRepeat(tracker: RepeatTracker, family: string | null):
   if (count !== 2) return "";
   return (
     "\n\n[harness] You already ran a " + family + " command in this task. " +
-    "Nothing changed unless you edited a file since then — do not re-check after every step."
+    "If the earlier result answers the same question, use it instead of re-checking."
   );
 }
 
@@ -120,48 +115,6 @@ export function noteRepeat(
     "\n\n[harness] This exact tool call has returned the same result three times. " +
     "Do not repeat it again unchanged; change the approach, batch related work, or finish."
   );
-}
-
-export interface ReadCacheState {
-  writeEpoch: number;
-  readOnlyCache: Map<string, { epoch: number; content: string; isError: boolean }>;
-}
-
-/** 只读调用是否可缓存：Read/Grep/Glob，以及被判定为只读的 shell 命令。 */
-export function isCacheableRead(call: PreparedCall): boolean {
-  if (!CACHEABLE_READ_TOOLS.has(call.request.name)) return false;
-  if (call.tool?.isReadOnly === true) return true;
-  return call.request.name === "Bash" && call.tool?.isConcurrencySafe(call.request.input) === true;
-}
-
-export function readCacheKey(call: PreparedCall): string {
-  return call.request.name + ":" + stableKey(call.request.input);
-}
-
-const CACHED_NOTE =
-  "\n\n[harness] Cached: no file changed since this exact call last ran, so the result is identical. Do not re-check; act on it.";
-
-/** 命中"期间没有任何写操作"的缓存时返回带说明的结果，未命中返回 null。 */
-export function readCacheHit(state: ReadCacheState, call: PreparedCall): { content: string; isError: boolean } | null {
-  if (!isCacheableRead(call)) return null;
-  const hit = state.readOnlyCache.get(readCacheKey(call));
-  if (!hit || hit.epoch !== state.writeEpoch) return null;
-  return { content: hit.content + CACHED_NOTE, isError: hit.isError };
-}
-
-/** 记录只读结果；写操作成功则推进纪元并整体失效缓存。 */
-export function recordToolResult(state: ReadCacheState, call: PreparedCall, content: string, isError: boolean): void {
-  if (isCacheableRead(call)) {
-    if (state.readOnlyCache.size >= 128) {
-      const oldest = state.readOnlyCache.keys().next().value;
-      if (oldest !== undefined) state.readOnlyCache.delete(oldest);
-    }
-    state.readOnlyCache.set(readCacheKey(call), { epoch: state.writeEpoch, content, isError });
-  }
-  if (call.tool?.isReadOnly !== true && !isError) {
-    state.writeEpoch++;
-    state.readOnlyCache.clear();
-  }
 }
 
 /** 重复调用 + 验证族两类反馈，合并成一段追加到工具结果末尾的文字。 */
@@ -285,44 +238,4 @@ export function pruneResult(content: string): string {
   const omitted = content.length - PRUNE_BUDGET;
   const marker = "\n\n[... middle pruned: " + omitted + " chars ...]\n\n";
   return content.slice(0, head) + marker + content.slice(-tail);
-}
-
-export interface PreflightState {
-  writeEpoch: number;
-  /** 族级检查记录：族名 -> 当时的写纪元。 */
-  familyChecks: Map<string, number>;
-  /** 已执行的测试运行次数。 */
-  testRuns: number;
-}
-
-/** 一个会话里允许的测试重跑上限：超过后必须先去改代码。 */
-export const MAX_TEST_RUNS = 6;
-
-/**
- * 执行前的两道闸：验证族短路 + 测试重跑上限。
- *
- * 族短路只声明"没有变化"，不复用上次的内容——不同 git 子命令的输出格式不同，
- * 直接回放旧内容会给出错误数据；而"期间没有任何写操作"本身就保证了状态未变。
- */
-export function preflight(state: PreflightState, call: PreparedCall): string | null {
-  if (call.request.name !== "Bash") return null;
-  const family = commandFamily(call.request.name, call.request.input);
-  if (!family) return null;
-
-  if (family === "pytest") {
-    if (state.testRuns >= MAX_TEST_RUNS) {
-      return "Blocked: this task has already run tests " + state.testRuns + " times. Edit the code first; " +
-        "re-running the same suite without a change cannot produce a different result.";
-    }
-    state.testRuns++;
-    return null;
-  }
-
-  const lastEpoch = state.familyChecks.get(family);
-  if (lastEpoch !== undefined && lastEpoch === state.writeEpoch) {
-    return "Nothing changed since your last " + family + " check (no file was written). " +
-      "Its earlier result still applies — act on it instead of re-checking.";
-  }
-  state.familyChecks.set(family, state.writeEpoch);
-  return null;
 }

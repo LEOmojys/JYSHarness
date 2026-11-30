@@ -101,7 +101,7 @@ function oneConstraint(v: ParsedVersion, part: string): boolean | null {
   if (op === "^") {
     if (c < 0) return false;
     if (width === 1) return sameMajor;
-    if (width === 2) return sameMinor;
+    if (width === 2 && major === 0) return sameMinor;
     // major 为 0 时 caret 更严格（0.x 视为不兼容边界）
     if (major > 0) return sameMajor;
     if (minor > 0) return v.major === 0 && v.minor === minor;

@@ -203,7 +203,7 @@ export interface VerifyResult {
 export function runVerify(dir: string, command: string, timeoutMs = 600_000): Promise<VerifyResult> {
   const started = Date.now();
   return new Promise((resolve) => {
-    const child = spawn(command, { cwd: dir, shell: true, windowsHide: true });
+    const child = spawn(command, { cwd: dir, shell: true, windowsHide: true, detached: process.platform !== "win32" });
     let out = "";
     const push = (d: Buffer) => {
       out += d.toString("utf8");
@@ -211,14 +211,27 @@ export function runVerify(dir: string, command: string, timeoutMs = 600_000): Pr
     };
     child.stdout.on("data", push);
     child.stderr.on("data", push);
-    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (!child.pid) return;
+      if (process.platform === "win32") {
+        // Kill descendants while the shell still owns the tree.
+        const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+        killer.once("error", () => child.kill("SIGKILL"));
+      } else {
+        try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+      }
+    }, timeoutMs);
     child.on("error", (err) => {
       clearTimeout(timer);
       resolve({ target: dir, ok: false, code: null, ms: Date.now() - started, tail: "spawn error: " + err.message });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      resolve({ target: dir, ok: code === 0, code, ms: Date.now() - started, tail: out.trim().split(/\r?\n/).slice(-25).join("\n") });
+      const output = out.trim().split(/\r?\n/).slice(-25).join("\n");
+      resolve({ target: dir, ok: !timedOut && code === 0, code: timedOut ? 124 : code, ms: Date.now() - started,
+        tail: timedOut ? `${output}\n验证超时（${timeoutMs} ms）`.trim() : output });
     });
   });
 }

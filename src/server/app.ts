@@ -103,6 +103,7 @@ interface PendingApproval {
 interface Hosted {
   session: Session;
   running: boolean;
+  compacting?: boolean;
   abort: AbortController | null;
   pending: Map<string, PendingApproval>;
   /** Recent file changes, so diffs survive a reload. */
@@ -118,6 +119,8 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
   const sessions = new Map<string, Hosted>();
   let activeId = "";
   let approvalSeq = 0;
+  let sessionActionPending = false;
+  let deletingSessionId: string | undefined;
   /**
    * 自己的 origin / Host 白名单，listen 之后才知道真实端口。
    *
@@ -129,13 +132,6 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
   const selfOrigins = new Set<string>();
   const selfHosts = new Set<string>();
 
-  /**
-   * 转录存储。**不能**通过 current().session.store 去拿：
-   * 删掉最后那个活动会话后 sessions 会变空，current() 就返回 undefined，
-   * 于是删除接口自己 500（实测就是这个）。
-   */
-  // 按目标会话解析 store：别的 workspace 各有 sessions 目录，用错会"点开却没有"。
-  const storeOf = (id: string) => sessions.get(id)?.session.store ?? current().session.store;
   const workspacePlugins = new Map<string, Promise<PluginLoadResult>>();
   if (opts.initialPlugins) workspacePlugins.set(opts.session.workspaceRoot, Promise.resolve(opts.initialPlugins));
 
@@ -322,6 +318,7 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       origin?: "subagent";
     },
   ): Promise<ApprovalOutcome> {
+    if (deletingSessionId === h.session.sessionId) return Promise.resolve("deny");
     if (opts.autoApprove) return Promise.resolve("allow");
     const id = "perm_" + ++approvalSeq;
     return new Promise<ApprovalOutcome>((resolve) => {
@@ -481,7 +478,8 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         if (!text && !images.length) return json(res, 400, { error: "empty message" });
         const h = body.session ? sessions.get(body.session) : current();
         if (!h) return json(res, 404, { error: "no such session" });
-        if (h.running) return json(res, 409, { error: "a turn is already running in this session" });
+        if (deletingSessionId === h.session.sessionId) return json(res, 409, { error: "会话正在删除" });
+        if (h.running || h.compacting) return json(res, 409, { error: "会话正在运行或压缩" });
         json(res, 202, { ok: true });
         void runTurn(h, text, images);
         return;
@@ -494,79 +492,86 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       if (route === "/api/sessions" && req.method === "POST") {
         const body = (await readJson(req)) as { action?: string; id?: string };
         const action = body.action ?? "";
-        if (action === "activate" && body.id) {
-          const h = sessions.get(body.id);
-          if (h) {
-            activeId = body.id;
-            return json(res, 200, await buildState(h));
-          }
-          // 只在磁盘上的历史会话：现场恢复并注册（早先直接 404，列表点不动）。
-          if (!opts.makeSession) return json(res, 404, { error: "not loaded; restart with --resume " + body.id });
-          const loaded = await storeOf(body.id).load(body.id);
-          if (!loaded.meta) return json(res, 404, { error: "no such session: " + body.id });
-          const fresh = await opts.makeSession(loaded.meta.workspaceRoot, {
-            sessionId: body.id,
-            resumeMessages: loaded.messages,
-          });
-          await fresh.init();
-          const hosted = await register(fresh);
-          activeId = body.id;
-          return json(res, 200, await buildState(hosted));
-        }
-        if (action === "new" || action === "fork") {
-          if (!opts.makeSession) return json(res, 400, { error: "session factory not configured" });
-          if (sessions.size >= 50) return json(res, 400, { error: "活动会话过多（上限 50），请先删除一些" });
-          const source = current().session;
-          const fresh = await opts.makeSession(source.workspaceRoot);
-          await fresh.init();
-          if (action === "fork") {
-            // 继承来的历史必须一起落盘：只赋 fresh.messages 的话，重启后 fork
-            // 会话只剩 fork 之后的两条消息，上下文全丢。
-            await fresh.replaceMessages(JSON.parse(JSON.stringify(source.messages)));
-          }
-          await register(fresh);
-          activeId = fresh.sessionId;
-          return json(res, 200, await buildState(sessions.get(fresh.sessionId)!));
-        }
-        if (action === "delete" && body.id) {
-          const live = sessions.get(body.id);
-          // 判据是"活动 + 磁盘"之和，只数活动会话会误判成最后一个。
-          const onDisk = await storeOf(body.id).ids();
-          const all = new Set<string>([...sessions.keys(), ...onDisk]);
-          if (all.size <= 1 && all.has(body.id)) {
-            return json(res, 400, { error: "不能删除最后一个会话" });
-          }
-          const wasActive = activeId === body.id;
-          if (live) {
-            live.abort?.abort();
-            // 等回合真退出：abort 是协作式的，落盘队列里可能还有 append；不等就删文件，
-            // 队列里的写会把转录重新创建出来（删了又复活）。
-            for (const deadline = Date.now() + 5000; live.running && Date.now() < deadline; ) await new Promise((r) => setTimeout(r, 10));
-            live.session.jobs.killAll();
-            for (const [id, pending] of live.pending) {
-              clearTimeout(pending.timer);
-              pending.resolve("deny");
-              live.pending.delete(id);
+        if (sessionActionPending) return json(res, 409, { error: "另一个会话操作正在进行" });
+        sessionActionPending = true;
+        try {
+          if (action === "activate" && body.id) {
+            const h = sessions.get(body.id);
+            if (h) {
+              activeId = body.id;
+              return json(res, 200, await buildState(h));
             }
-            await live.session.flushPersist().catch(() => {});
-            sessions.delete(body.id);
-            if (activeId === body.id) activeId = sessions.keys().next().value!;
-          }
-          // 历史会话（只存在于磁盘）也要能删，否则重启后又会冒出来。
-          const removed = await storeOf(body.id).remove(body.id);
-          if (!live && !removed) return json(res, 404, { error: "会话不存在" });
-          // 删掉最后一个活动会话后自动补一个空的，界面不会停在"没有会话"。
-          if (sessions.size === 0 && opts.makeSession) {
-            const fresh = await opts.makeSession(undefined);
+            // 只在磁盘上的历史会话：现场恢复并注册（早先直接 404，列表点不动）。
+            if (!opts.makeSession) return json(res, 404, { error: "not loaded; restart with --resume " + body.id });
+            const loaded = await current().session.store.load(body.id);
+            if (!loaded.meta) return json(res, 404, { error: "no such session: " + body.id });
+            const fresh = await opts.makeSession(loaded.meta.workspaceRoot, {
+              sessionId: body.id,
+              resumeMessages: loaded.messages,
+            });
             await fresh.init();
+            const hosted = await register(fresh);
+            activeId = body.id;
+            return json(res, 200, await buildState(hosted));
+          }
+          if (action === "new" || action === "fork") {
+            if (!opts.makeSession) return json(res, 400, { error: "session factory not configured" });
+            if (sessions.size >= 50) return json(res, 400, { error: "活动会话过多（上限 50），请先删除一些" });
+            const source = current().session;
+            const fresh = await opts.makeSession(source.workspaceRoot);
+            await fresh.init();
+            if (action === "fork") {
+              // 继承来的历史必须一起落盘：只赋 fresh.messages 的话，重启后 fork
+              // 会话只剩 fork 之后的两条消息，上下文全丢。
+              await fresh.replaceMessages(JSON.parse(JSON.stringify(source.messages)));
+            }
             await register(fresh);
+            activeId = fresh.sessionId;
+            return json(res, 200, await buildState(sessions.get(fresh.sessionId)!));
           }
-          if (wasActive || !sessions.has(activeId)) {
-            activeId = sessions.keys().next().value ?? activeId;
+          if (action === "delete" && body.id) {
+            deletingSessionId = body.id;
+            const live = sessions.get(body.id);
+            if (live?.compacting) return json(res, 409, { error: "会话正在压缩，请稍后重试" });
+            const store = live?.session.store ?? current().session.store;
+            const onDisk = await store.ids();
+            const all = new Set([...sessions.keys(), ...onDisk]);
+            const needsReplacement = live && sessions.size === 1;
+            if ((all.size <= 1 && all.has(body.id)) || (needsReplacement && !opts.makeSession)) {
+              return json(res, 400, { error: "不能删除最后一个会话" });
+            }
+            if (live) {
+              live.abort?.abort();
+              for (const [id, pending] of live.pending) {
+                clearTimeout(pending.timer);
+                pending.resolve("deny");
+                live.pending.delete(id);
+              }
+              for (const deadline = Date.now() + 5000; live.running && Date.now() < deadline; ) {
+                await new Promise((resolve) => setTimeout(resolve, 10));
+              }
+              if (live.running) return json(res, 409, { error: "会话仍在停止，请稍后重试" });
+              await live.session.flushPersist();
+              if (sessions.size === 1 && opts.makeSession) {
+                const fresh = await opts.makeSession(undefined);
+                await fresh.init();
+                await register(fresh);
+              }
+            }
+            const removed = await store.remove(body.id);
+            if (!live && !removed) return json(res, 404, { error: "会话不存在" });
+            if (live) {
+              live.session.jobs.killAll();
+              sessions.delete(body.id);
+            }
+            if (!sessions.has(activeId)) activeId = current().session.sessionId;
+            return json(res, 200, await buildState(current()));
           }
-          return json(res, 200, await buildState(current()));
+          return json(res, 400, { error: "unknown action" });
+        } finally {
+          deletingSessionId = undefined;
+          sessionActionPending = false;
         }
-        return json(res, 400, { error: "unknown action" });
       }
 
       if (route === "/api/permission" && req.method === "POST") {
@@ -621,7 +626,13 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         // /compact 可以带关注点：只切第一段当命令，剩下的原样传给摘要器。
         const [name, ...args] = cmd.split(/\s+/);
         if (name === "compact") {
-          const r = await h.session.compactNow(args.join(" ").trim() || undefined);
+          if (deletingSessionId === h.session.sessionId || h.compacting) {
+            return json(res, 409, { error: "会话正在删除或压缩" });
+          }
+          h.compacting = true;
+          const r = await h.session.compactNow(args.join(" ").trim() || undefined).finally(() => {
+            h.compacting = false;
+          });
           broadcast({
             type: "compaction",
             sessionId: h.session.sessionId,
@@ -1042,7 +1053,8 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
 
         if (body.action === "remove" && body.path) {
           const target = realResolve(body.path);
-          // 先离开要删的工作树，再清掉绑定它的会话，最后删目录。
+          const removed = await removeWorktree(repo, target, body.force === true);
+          if (!removed.ok) return json(res, 400, { error: removed.error });
           if (current().session.workspaceRoot === target) await switchTo(repo);
           for (const [id, h] of [...sessions.entries()]) {
             if (h.session.workspaceRoot !== target) continue;
@@ -1050,8 +1062,6 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
             h.session.jobs.killAll();
             sessions.delete(id);
           }
-          const removed = await removeWorktree(repo, target, body.force === true);
-          if (!removed.ok) return json(res, 400, { error: removed.error });
           const left = await listWorktrees(repo);
           return json(res, 200, { ok: true, state: await buildState(current()), worktrees: left });
         }

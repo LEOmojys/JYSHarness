@@ -7,7 +7,10 @@
  */
 function field(labelText, control) {
   const row = el("div", "form-row");
-  row.appendChild(el("label", "", labelText));
+  const label = el("label", "", labelText);
+  const id = control.id || control.querySelector("input, select")?.id;
+  if (id) label.htmlFor = id;
+  row.appendChild(label);
   row.appendChild(control);
   return row;
 }
@@ -216,7 +219,7 @@ function renderSettings(cfg) {
 
   void refreshPluginList();
 
-  const refreshModels = () => {
+  const refreshModels = (providerChanged) => {
     const provider = providerSel.value;
     list.innerHTML = "";
     for (const m of MODEL_PRESETS[provider] || []) {
@@ -226,17 +229,18 @@ function renderSettings(cfg) {
     }
     const defaults = cfg.defaults[provider] || {};
     if (!modelInput.value.trim() && defaults.model) modelInput.value = defaults.model;
-    if (defaults.baseUrl) $("cfgBaseUrl").value = defaults.baseUrl;
+    if (providerChanged) $("cfgBaseUrl").value = defaults.baseUrl || "";
   };
   providerSel.addEventListener("change", () => {
     modelInput.value = "";
-    refreshModels();
+    refreshModels(true);
   });
-  refreshModels();
+  refreshModels(false);
 }
 
 function mcpRow(server) {
   const row = el("div", "mcp-row");
+  row.originalServer = server;
   const name = input("", server.name, "text", "名称");
   name.className = "mcp-name";
   const command = input("", server.command, "text", "命令，如 npx");
@@ -258,8 +262,9 @@ function collectSettings() {
   const rows = [...document.querySelectorAll("#cfgMcpList .mcp-row")].map((row) => ({
     name: row.querySelector(".mcp-name").value.trim(),
     command: row.querySelector(".mcp-command").value.trim(),
-    args: row.querySelector(".mcp-args").value.trim() ? row.querySelector(".mcp-args").value.trim().split(/\s+/) : [],
-    env: {},
+    args: row.querySelector(".mcp-args").value === (row.originalServer.args || []).join(" ")
+      ? (row.originalServer.args || []) : row.querySelector(".mcp-args").value.trim() ? row.querySelector(".mcp-args").value.trim().split(/\s+/) : [],
+    env: row.originalServer.env || {},
   }));
   const payload = {
     scope: $("cfgScope").value,

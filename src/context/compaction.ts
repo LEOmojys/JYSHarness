@@ -14,8 +14,8 @@
  *   3. tool_use / tool_result 必须成对。任何裁剪之后都要过 repairToolPairs，
  *      否则一个孤立的 tool_result 就是 400。
  */
-import type { Message, TextBlock, ToolResultBlock } from "../core/types.ts";
-import { textBlock } from "../core/types.ts";
+import type { Message, TextBlock, ToolResultBlock, Usage } from "../core/types.ts";
+import { getText, textBlock } from "../core/types.ts";
 import { estimateMessagesTokens } from "../util/tokens.ts";
 import type { ModelProvider, StreamEvent } from "../providers/types.ts";
 
@@ -294,6 +294,7 @@ export interface SummaryOptions {
   focus?: string;
   signal?: AbortSignal;
   maxTokens?: number;
+  onUsage?: (usage: Usage) => void;
 }
 
 export const SUMMARY_SYSTEM =
@@ -377,6 +378,11 @@ export async function summarizeTranscript(
   try {
     for await (const ev of provider.stream(request) as AsyncGenerator<StreamEvent>) {
       if (ev.type === "text_delta") summary += ev.text;
+      if (ev.type === "done") {
+        if (ev.message.usage) opts.onUsage?.(ev.message.usage);
+        const finalText = getText(ev.message.content);
+        if (finalText.trim()) summary = finalText;
+      }
     }
   } catch {
     return null;

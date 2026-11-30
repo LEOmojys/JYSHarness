@@ -266,6 +266,7 @@ export async function loadPlugins(workspaceRoot: string, logger: Logger, opts: L
   const discoveredAll = discoverPlugins(workspaceRoot);
   const manifestByDir = new Map<string, PluginManifest>();
   const discoveredByName = new Map<string, (typeof discoveredAll)[number]>();
+  const nameOwners = new Map<string, string[]>();
   const installedNames = new Map<string, string>();
   const idOwners = new Map<string, string[]>();
   for (const d of discoveredAll) {
@@ -273,6 +274,7 @@ export async function loadPlugins(workspaceRoot: string, logger: Logger, opts: L
       const m = readManifest(d.manifestPath);
       if (m.enabled === false) continue;
       manifestByDir.set(d.dir, m);
+      nameOwners.set(m.name, [...(nameOwners.get(m.name) ?? []), d.dir]);
       discoveredByName.set(m.name, d);
       installedNames.set(m.name, m.version ?? "0.0.0");
       const id = (m.id ?? path.basename(d.dir)).trim();
@@ -281,6 +283,15 @@ export async function loadPlugins(workspaceRoot: string, logger: Logger, opts: L
       idOwners.set(key, [...(idOwners.get(key) ?? []), path.basename(d.dir)]);
     } catch {
       /* 坏清单留给下面报错 */
+    }
+  }
+  for (const [name, dirs] of nameOwners) {
+    if (dirs.length < 2) continue;
+    discoveredByName.delete(name);
+    installedNames.delete(name);
+    for (const dir of dirs) {
+      if (opts.onlyDirs && !opts.onlyDirs.some(target => path.relative(target, dir) === "")) continue;
+      result.errors.push({ plugin: path.basename(dir), dir, message: `duplicate plugin name '${name}' shared by: ${dirs.join(", ")}` });
     }
   }
   const duplicateIds = new Map([...idOwners].filter(([, owners]) => owners.length > 1));
@@ -322,23 +333,23 @@ export async function loadPlugins(workspaceRoot: string, logger: Logger, opts: L
     try {
       manifest = readManifest(discovered.manifestPath);
     } catch (err) {
-      result.errors.push({ plugin: label, message: err instanceof Error ? err.message : String(err) });
+      result.errors.push({ plugin: label, dir: discovered.dir, message: err instanceof Error ? err.message : String(err) });
       continue;
     }
     if (manifest.enabled === false) continue;
     if (cyclicNames.has(manifest.name)) {
-      result.errors.push({ plugin: label, message: "依赖关系形成循环：" + manifest.name });
+      result.errors.push({ plugin: label, dir: discovered.dir, message: "依赖关系形成循环：" + manifest.name });
       continue;
     }
     const pluginId = (manifest.id ?? label).trim();
     if (!isPluginName(pluginId)) {
-      result.errors.push({ plugin: label, message: "plugin.json id must be a valid single path segment" });
+      result.errors.push({ plugin: label, dir: discovered.dir, message: "plugin.json id must be a valid single path segment" });
       continue;
     }
     const idKey = pluginId.toLowerCase();
     const owners = duplicateIds.get(idKey);
     if (owners) {
-      result.errors.push({ plugin: label, message: "duplicate plugin id '" + pluginId + "' shared by: " + owners.join(", ") });
+      result.errors.push({ plugin: label, dir: discovered.dir, message: "duplicate plugin id '" + pluginId + "' shared by: " + owners.join(", ") });
       continue;
     }
 
@@ -348,7 +359,7 @@ export async function loadPlugins(workspaceRoot: string, logger: Logger, opts: L
     const compat = checkCompat(manifest, availableForCheck);
     const fatal = compat.filter((i) => i.severity === "error");
     if (fatal.length) {
-      result.errors.push({ plugin: label, message: "兼容性校验失败：" + fatal.map((i) => i.message).join("；") });
+      result.errors.push({ plugin: label, dir: discovered.dir, message: "兼容性校验失败：" + fatal.map((i) => i.message).join("；") });
       continue;
     }
     for (const issue of compat) result.warnings.push({ plugin: label, message: issue.message });
@@ -477,7 +488,7 @@ export async function loadPlugins(workspaceRoot: string, logger: Logger, opts: L
         logger.info("plugin " + label + ": 以 Cordis 兼容模式加载");
       }
     } catch (err) {
-      result.errors.push({ plugin: label, message: err instanceof Error ? err.message : String(err) });
+      result.errors.push({ plugin: label, dir: discovered.dir, message: err instanceof Error ? err.message : String(err) });
       continue;
     }
 
@@ -579,12 +590,12 @@ async function loadInHost(
     contributions = await hostFor(pluginDir, workspaceRoot, onLog).start();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    result.errors.push({ plugin: label, message: "进程隔离宿主启动失败：" + msg });
+    result.errors.push({ plugin: label, dir: pluginDir, message: "进程隔离宿主启动失败：" + msg });
     return;
   }
 
   if (contributions.descriptors.length === 0 && contributions.errors.length) {
-    for (const e of contributions.errors) result.errors.push({ plugin: label, message: e.message });
+    for (const e of contributions.errors) result.errors.push({ plugin: label, dir: pluginDir, message: e.message });
     return;
   }
 

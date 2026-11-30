@@ -169,7 +169,7 @@ async function list(argv: string[], flags: Set<string>): Promise<void> {
           workspace: args.workspace,
           plugins: installed.map((p) => ({
             ...p,
-            errors: result.errors.filter((e) => e.plugin === p.name).map((e) => e.message),
+            errors: result.errors.filter((e) => e.dir === p.dir).map((e) => e.message),
           })),
           errors: result.errors,
           warnings: result.warnings,
@@ -188,14 +188,14 @@ async function list(argv: string[], flags: Set<string>): Promise<void> {
     console.log("");
     return;
   }
-  const loadedByName = new Map(result.plugins.map((p) => [p.name, p]));
-  const metaByName = new Map(listInstalled(args.workspace).map((m) => [m.name, m]));
+  const loadedByDir = new Map(result.plugins.map((p) => [p.dir, p]));
+  const metaByDir = new Map(listInstalled(args.workspace).map((m) => [m.dir, m]));
   // 错误只打印一次：以前同一批错误在函数头尾各打一遍（一遍半角冒号、一遍全角）
   for (const err of result.errors) console.log("  " + paint.red("x") + " " + err.plugin + "：" + err.message);
   for (const warn of result.warnings) console.log("  " + paint.yellow("!") + " " + warn.plugin + "：" + warn.message);
   for (const info of infos) {
-    const loaded = loadedByName.get(info.name);
-    const meta = metaByName.get(info.name);
+    const loaded = loadedByDir.get(info.dir);
+    const meta = metaByDir.get(info.dir);
     const counts = loaded
       ? paint.dim("  tools=" + loaded.tools + " skills=" + loaded.skills + " hooks=" + loaded.hooks)
       : paint.dim("  （未加载）");
@@ -250,7 +250,6 @@ async function test(argv: string[]): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  const names = new Set(result.plugins.map((p) => p.name));
   for (const plugin of result.plugins) {
     console.log(paint.green("OK " + plugin.name) + paint.dim(" v" + plugin.version + "  " + plugin.dir));
     for (const tool of result.tools) {
@@ -263,7 +262,6 @@ async function test(argv: string[]): Promise<void> {
     }
   }
   for (const err of result.errors) {
-    if (names.has(err.plugin)) continue;
     console.log(paint.red("FAIL " + err.plugin + "：" + err.message));
   }
   console.log("");

@@ -676,3 +676,62 @@ test("server: deleting or switching to a disk-only session works", async () => {
   }
 });
 
+
+
+test("server: deleting an active session removes its transcript from its own workspace", async () => {
+  const first = await tempWorkspace();
+  const second = await tempWorkspace();
+  const h = await boot(first, [], true);
+  const post = (route: string, body: object) => fetch(h.server.url + route, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  try {
+    const switched = await post("api/workspace", { path: second });
+    assert.equal(switched.status, 200);
+    const { sessionId } = await switched.json();
+    const { SessionStore } = await import("../src/session/store.ts");
+    const otherStore = new SessionStore(path.join(second, ".harness", "sessions"));
+    assert.ok((await otherStore.ids()).includes(sessionId));
+    const response = await post("api/sessions", { action: "delete", id: sessionId });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).sessionId, h.session.sessionId);
+    assert.equal((await otherStore.ids()).includes(sessionId), false);
+  } finally {
+    await h.stop();
+  }
+});
+
+
+test("server: deleting a session rejects concurrent sends and session actions", async (t) => {
+  const h = await boot(await tempWorkspace(), [], true);
+  const post = (route: string, body: object) => fetch(h.server.url + route, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  let enter!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  let deleting: Promise<Response> | undefined;
+  try {
+    assert.equal((await post("api/sessions", { action: "new" })).status, 200);
+    const originalIds = h.session.store.ids.bind(h.session.store);
+    t.mock.method(h.session.store, "ids", async () => {
+      enter();
+      await released;
+      return originalIds();
+    });
+    const id = h.session.sessionId;
+    deleting = post("api/sessions", { action: "delete", id });
+    await Promise.race([entered, deleting.then(() => assert.fail("deletion did not reach the store"))]);
+    assert.equal((await post("api/message", { text: "go", session: id })).status, 409);
+    assert.equal((await post("api/command", { command: "compact", session: id })).status, 409);
+    assert.equal((await post("api/sessions", { action: "activate", id })).status, 409);
+    release();
+    assert.equal((await deleting).status, 200);
+    assert.equal((await originalIds()).includes(id), false);
+  } finally {
+    release();
+    await deleting?.catch(() => {});
+    await h.stop();
+  }
+});

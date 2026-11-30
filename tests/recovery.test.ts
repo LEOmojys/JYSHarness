@@ -176,10 +176,13 @@ test("recovery: rate limits are retried and then abandoned", async () => {
 });
 
 test("recovery: 413 gets exactly one reactive compaction attempt", async () => {
-  const provider = fakeProvider([{ throw: "prompt_too_long" }, { text: "summary" }, { text: "answer" }]);
+  const provider = fakeProvider([{ throw: "prompt_too_long" }, { text: "answer" }]);
   const { events, terminal } = await drain(params({ provider }));
   assert.equal(terminal, "completed");
   assert.ok(events.some((e) => e.type === "compaction" && e.applied.includes("reactive_compact")));
+  assert.equal(provider.requests.length, 2);
+  assert.deepEqual((provider.requests[1] as { messages: unknown[] }).messages,
+    (provider.requests[0] as { messages: unknown[] }).messages);
 });
 
 test("recovery: a network blip is retried instead of ending the turn", async () => {
@@ -268,7 +271,7 @@ test("fallback: switched at most once, no ping-pong", async () => {
 });
 
 test("fallback: 413 is not a fallback case (the model cannot help a too-long prompt)", async () => {
-  const primary = fakeProvider([{ throw: "prompt_too_long" }, { text: "summary" }, { throw: "prompt_too_long" }]);
+  const primary = fakeProvider([{ throw: "prompt_too_long" }, { throw: "prompt_too_long" }]);
   const secondary = fakeProvider([{ text: "should not be used" }]);
   const { terminal } = await drain(params({ provider: primary, fallback: { provider: secondary, model: "fallback-1" } }));
   assert.equal(terminal, "prompt_too_long");

@@ -155,8 +155,8 @@ export class SessionStore {
     try {
       await unlink(this.file(sessionId));
       removed = true;
-    } catch {
-      /* already gone */
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
     try {
       const files = await readdir(this.dir);
