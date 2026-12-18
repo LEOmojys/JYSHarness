@@ -1,0 +1,8 @@
+{
+  "name": "ci-health",
+  "version": "0.1.0",
+  "description": "CI 运行记录健康度：/ci-health 与 /ci-health <精确流水线名称>（零依赖，进程隔离，只读）",
+  "entry": "index.ts",
+  "isolation": "process",
+  "enabled": true
+}

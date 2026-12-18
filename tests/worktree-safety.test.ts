@@ -5,6 +5,7 @@ import { mkdtemp, mkdir, writeFile, readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { linkDependencies } from "../src/core/worktreeOps.ts";
 import { createWorktree, removeWorktree } from "../src/core/worktrees.ts";
 
 const git = (cwd: string, args: string[]) => execFileSync("git", args, { cwd }).toString("utf8").trim();
@@ -53,4 +54,22 @@ test("worktree: removal refuses to discard uncommitted work unless forced", asyn
   const forced = await removeWorktree(root, created.path, true);
   assert.equal(forced.ok, true, forced.ok ? "" : forced.error);
   assert.equal(existsSync(created.path), false);
+});
+
+
+test("worktree removal preserves shared dependency contents and restores links after Git refuses", async () => {
+  const root = await repo();
+  const made = await createWorktree(root, "shared-deps");
+  assert.ok(made.ok);
+  const source = path.join(root, "vendor");
+  await mkdir(source);
+  await writeFile(path.join(source, "keep.txt"), "shared bytes");
+  assert.equal(linkDependencies(root, made.path, ["vendor"])[0].status, "linked");
+  git(root, ["worktree", "lock", made.path]);
+  assert.equal((await removeWorktree(root, made.path, true)).ok, false);
+  assert.equal(await readFile(path.join(made.path, "vendor", "keep.txt"), "utf8"), "shared bytes");
+  git(root, ["worktree", "unlock", made.path]);
+  assert.ok((await removeWorktree(root, made.path, true)).ok);
+  assert.equal(existsSync(made.path), false);
+  assert.equal(await readFile(path.join(source, "keep.txt"), "utf8"), "shared bytes");
 });

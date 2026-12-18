@@ -1,0 +1,7 @@
+{
+  "name": "npm-scripts",
+  "version": "0.1.0",
+  "description": "只读展示工作区 package.json 中的 npm scripts",
+  "entry": "index.ts",
+  "enabled": true
+}

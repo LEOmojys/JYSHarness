@@ -903,7 +903,7 @@ async function runSlash(text) {
   if (cmd === "new") return newSession(false);
   if (cmd === "fork") return newSession(true);
   if (cmd === "skills") return command("skills");
-  notice("未知命令：/" + cmd);
+  return command(text.slice(1).trim());
 }
 
 function notice(text) {

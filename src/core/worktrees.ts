@@ -5,8 +5,9 @@
  * worktree isolates transcripts, rules and checkpoints for free.
  */
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, lstatSync, readlinkSync, unlinkSync, symlinkSync } from "node:fs";
 import path from "node:path";
+import { canonicalPath, SHARED_DEPS } from "./worktreeOps.ts";
 
 export interface WorktreeInfo {
   path: string;
@@ -218,11 +219,41 @@ export async function removeWorktree(
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const abs = path.resolve(worktreePath);
   const root = path.resolve(repoRoot);
-  if (abs === root) return { ok: false, error: "不能删除主工作树" };
-  const args = ["worktree", "remove", abs];
-  if (force) args.push("--force");
-  const res = await git(root, args);
-  if (res.code !== 0) return { ok: false, error: (res.stderr || res.stdout).trim() || "删除失败" };
+  const checkout = canonicalPath(abs);
+  // Check Git's actual registrations before touching links in the supplied directory.
+  const listing = await git(root, ["worktree", "list", "--porcelain", "-z"]);
+  if (listing.code !== 0) return { ok: false, error: listing.stderr || "读取工作树列表失败" };
+  const paths = listing.stdout.split("\0").filter(field => field.startsWith("worktree "))
+    .map(field => canonicalPath(field.slice("worktree ".length)));
+  if (paths[0] && path.relative(paths[0], checkout) === "") return { ok: false, error: "不能删除主工作树" };
+  if (!paths.some(dir => path.relative(dir, checkout) === "")) return { ok: false, error: "路径不是已登记的工作树" };
+
+  // Git for Windows may traverse a junction during recursive removal. Unlink
+  // the shared dependency entries first, including links made by older versions.
+  if (!force) {
+    const status = await git(checkout, ["status", "--porcelain", "--untracked-files=normal"]);
+    if (status.code !== 0 || status.stdout.trim()) return { ok: false, error: status.stderr.trim() || "工作树含未提交或未跟踪的改动" };
+  }
+  const detached: { file: string; target: string }[] = [];
+  try {
+    for (const name of SHARED_DEPS) {
+      const file = path.join(checkout, name);
+      if (!lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) continue;
+      const target = readlinkSync(file);
+      unlinkSync(file);
+      detached.push({ file, target });
+    }
+    const args = ["worktree", "remove", ...(force ? ["--force"] : []), "--", checkout];
+    const res = await git(root, args);
+    if (res.code !== 0) throw new Error((res.stderr || res.stdout).trim() || "删除失败");
+  } catch (err) {
+    const errors = [err instanceof Error ? err.message : String(err)];
+    for (const { file, target } of detached) {
+      try { symlinkSync(target, file, process.platform === "win32" ? "junction" : "dir"); }
+      catch (restoreError) { errors.push(`恢复链接 ${file} 失败：${restoreError}`); }
+    }
+    return { ok: false, error: errors.join("\n") };
+  }
   // 清掉已失效的 worktree 元数据（目录被手动删掉时 git 会一直记着）。
   await git(root, ["worktree", "prune"]);
   return { ok: true };

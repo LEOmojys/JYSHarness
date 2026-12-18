@@ -1,7 +1,7 @@
 /** `jys worktree …`：列出/预检/合并并行任务的工作树。 */
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { createWorktree, ensureExcludedOnce, listWorktrees, mainRepositoryRoot, removeWorktree } from "../core/worktrees.ts";
+import { createWorktree, ensureExcludedOnce, listWorktrees, mainRepositoryRoot, repositoryRoot, removeWorktree } from "../core/worktrees.ts";
 import { currentBranch, mergeBranches, mergeBranchesAsync, preflightAll } from "../core/worktreeMerge.ts";
 import { conflictedFiles, linkDependencies, rebaseWorktree, runVerify, verifyBranches, withRepoLock } from "../core/worktreeOps.ts";
 import { SessionStore } from "../session/store.ts";
@@ -191,7 +191,9 @@ export async function runWorktree(argv: string[], workspace: string): Promise<nu
   }
 
   if (action === "conflicts") {
-    const files = conflictedFiles(repoRoot);
+    const checkout = await repositoryRoot(workspace);
+    if (!checkout) { console.error("无法确定当前工作树"); return 1; }
+    const files = conflictedFiles(checkout);
     if (!files.length) { console.log("没有未解决的冲突"); return 0; }
     for (const f of files) console.log("  " + f);
     return 1;

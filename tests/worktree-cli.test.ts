@@ -75,3 +75,16 @@ test("rebase resolves the task branch even when the main directory has the same 
   assert.equal(git("rev-parse", "jys/" + name), git("rev-parse", "task"));
   assert.equal(git("rev-parse", "main"), original);
 });
+
+
+test("conflicts reads the linked checkout index from a subdirectory", async t => {
+  const { dir, git } = fixture(t, true);
+  const linked = path.join(dir, ".harness", "worktrees", "conflicting");
+  git("worktree", "add", linked, "task");
+  assert.throws(() => git("-C", linked, "merge", "main"));
+  const output: string[] = [];
+  t.mock.method(console, "log", (message: string) => output.push(message));
+  assert.equal(await runWorktree(["conflicts"], dir), 0);
+  assert.equal(await runWorktree(["conflicts"], path.join(linked, ".jysharness")), 1);
+  assert.ok(output.some(line => line.trim() === "message.txt"));
+});

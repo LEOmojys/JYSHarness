@@ -673,7 +673,6 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
             params: { name, plugin: hit.plugin },
             text: hit.output,
           });
-          await emitState(h);
           return json(res, 200, { ok: true, output: hit.output });
         }
         await emitState(h);
