@@ -7,8 +7,11 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { truncateOutput } from "../util/truncate.ts";
+import { redactSecrets } from "../util/redact.ts";
 import type { SandboxPolicy } from "./paths.ts";
+import { watchSandboxExit } from "./win.ts";
 import { buildSpawnPlan } from "./policy.ts";
+import { memoryPressure } from "./resources.ts";
 
 /** Find an executable on PATH (and a couple of well-known install locations). */
 function whichSync(cmd: string, extra: string[] = []): string | null {
@@ -29,6 +32,7 @@ function whichSync(cmd: string, extra: string[] = []): string | null {
 let cachedShell: { cmd: string; args: string[] } | null = null;
 
 export interface CommandResult {
+  resourceBlocked?: boolean;
   stdout: string;
   stderr: string;
   exitCode: number;
@@ -75,6 +79,12 @@ export async function runCommand(
     policy: SandboxPolicy;
   },
 ): Promise<CommandResult> {
+  opts.signal?.throwIfAborted();
+  const pressure = memoryPressure();
+  if (pressure) return {
+    resourceBlocked: true, exitCode: 125, timedOut: false, truncated: false,
+    stdout: "", stderr: pressure + "，命令未启动。请先释放内存，或用 JobList 和 JobKill 管理后台任务。",
+  };
   const timeoutMs = opts.timeoutMs ?? 120_000;
   const shell = shellForPlatform();
   const cwd = opts.cwd || opts.policy.workspaceRoot;
@@ -83,9 +93,13 @@ export async function runCommand(
     const plan = buildSpawnPlan(command, { cwd, policy: opts.policy, shell, env: opts.env });
     const child = spawn(plan.command, plan.args, {
       cwd,
+      // Keep the supervisor out of libuv's kill-on-parent-exit job. It watches
+      // the parent handle itself and must survive long enough to revoke ACLs.
+      detached: !!plan.leaseRoot,
       env: plan.env as Record<string, string>,
       windowsHide: true,
     });
+    const cleanup = watchSandboxExit(child, plan);
 
     let stdout = "";
     let stderr = "";
@@ -135,9 +149,10 @@ export async function runCommand(
       reject(err);
     });
 
-    child.on("close", (code) => {
+    child.on("close", async (code) => {
       clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);
+      await cleanup;
       const withTail = (head: string, dropped: number, tail: string): string =>
         dropped ? head + "\n[... " + dropped + " bytes omitted ...]\n" + tail : head;
       resolve({
@@ -154,12 +169,10 @@ export async function runCommand(
 /** Render a command result in the shape the model expects to read. */
 export function formatCommandResult(r: CommandResult, maxChars = 30_000): string {
   // 头尾都留：命令报错几乎总在最后几行，只截头会把最有用的部分丢掉。
-  const clip = (s: string): string => truncateOutput(s, maxChars).content;
+  const clip = (s: string): string => truncateOutput(redactSecrets(s), maxChars).content;
   const parts: string[] = ["exit_code=" + r.exitCode];
   if (r.timedOut) parts.push("timed_out=true");
   if (r.stdout.trim()) parts.push(clip(r.stdout));
   if (r.stderr.trim()) parts.push("[stderr]\n" + clip(r.stderr));
   return parts.join("\n");
 }
-
-

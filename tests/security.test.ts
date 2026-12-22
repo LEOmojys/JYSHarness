@@ -219,8 +219,8 @@ test("security: writing files that shape future sessions requires confirmation",
     const v = guardPath(path.join(root, rel), { access: "write", policy });
     assert.equal(v.decision?.behavior, "deny", rel + " -> " + (v.decision?.behavior ?? "allow"));
   }
-  // 普通文件与 harness 自己的记忆文件不受影响
-  for (const rel of ["src/app.ts", "README.md", ".harness/memory.md"]) {
+  assert.equal(guardPath(path.join(root, ".harness/memory.md"), { access: "write", policy }).decision?.behavior, "deny");
+  for (const rel of ["src/app.ts", "README.md"]) {
     assert.equal(guardPath(path.join(root, rel), { access: "write", policy }).decision, null, rel);
   }
 });

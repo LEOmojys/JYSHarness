@@ -120,6 +120,7 @@ export class AnthropicProvider implements ModelProvider {
     const content: ContentBlock[] = [];
     const toolBuffers = new Map<number, { id: string; name: string; json: string }>();
     let stopReason: AssistantMessage["stopReason"] = "end_turn";
+    let finished = false;
     let usage: {
       inputTokens: number;
       outputTokens: number;
@@ -193,6 +194,7 @@ export class AnthropicProvider implements ModelProvider {
           }
           if (ev.delta?.stop_reason) {
             const sr = ev.delta.stop_reason;
+            finished = sr === "end_turn" || sr === "stop_sequence" || sr === "max_tokens";
             stopReason = sr === "tool_use" ? "tool_use" : sr === "max_tokens" ? "max_tokens" : "end_turn";
           }
           break;
@@ -206,6 +208,7 @@ export class AnthropicProvider implements ModelProvider {
       }
     }
 
+    if (req.requireComplete && !finished) throw new Error("Summary stream ended without a normal stop reason");
     const message: AssistantMessage = { role: "assistant", content, stopReason, usage };
     yield { type: "done", message };
   }

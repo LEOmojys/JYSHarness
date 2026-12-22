@@ -61,18 +61,27 @@
           </select>
           <label for="modeSelect">权限模式</label>
           <select id="modeSelect" title="权限模式">
-            <option value="default">默认</option>
-            <option value="acceptEdits">自动接受编辑</option>
-            <option value="plan">计划</option>
-            <option value="auto">自动（只放行只读命令）</option>
-            <option value="dontAsk">不询问</option>
-            <option value="bypassPermissions">完全放行</option>
+            <option value="default">标准</option>
+            <option value="plan">只读规划</option>
+            <option value="auto">智能执行</option>
+            <option value="bypassPermissions">高自主</option>
+          </select>
+          <div id="modeHint" class="muted small"></div>
+          <label for="editsSelect">普通文件编辑</label>
+          <select id="editsSelect">
+            <option value="ask">按规则审批</option>
+            <option value="auto">自动接受</option>
+          </select>
+          <label for="approvalSelect">需要确认时</label>
+          <select id="approvalSelect">
+            <option value="ask">询问我</option>
+            <option value="never">直接拒绝</option>
           </select>
           <label for="sandboxSelect">文件沙箱</label>
           <select id="sandboxSelect" title="文件沙箱">
             <option value="read-only">只读</option>
             <option value="workspace-write">工作区可写</option>
-            <option value="danger-full-access">完全放行</option>
+            <option value="danger-full-access">关闭沙箱</option>
           </select>
             <div class="options-actions">
           <button class="ghost" id="undoBtn" title="撤销最近一次文件修改">撤销</button>
@@ -124,7 +133,8 @@
       <p class="muted small" id="permTip"></p>
       <div class="modal-actions">
         <button class="ghost" id="denyBtn">拒绝</button>
-        <button class="ghost" id="alwaysBtn">总是允许</button>
+        <button class="ghost" id="taskBtn">本次任务允许</button>
+        <button class="ghost" id="alwaysBtn">本会话允许</button>
         <button class="primary" id="allowBtn">允许一次</button>
       </div>
     </div>
@@ -167,6 +177,9 @@
             <input type="text" id="wsWtName" placeholder="新任务名，如 fix-login" />
             <input type="text" id="wsWtBase" placeholder="基线分支（默认当前 HEAD）" />
             <button class="ghost" id="wsWtCreate">新建工作树</button>
+          </div>
+          <div class="form-inline" style="margin-top: 6px">
+            <textarea id="wsWtRequirements" rows="2" style="width:100%;resize:vertical" aria-label="工作树验收条件" placeholder="验收条件（可选，每行一条）。保存到本地分支，解决合并冲突时发送给模型。"></textarea>
           </div>
         </div>
         <div class="settings-section">
@@ -216,6 +229,7 @@
   <script src="/md.js"></script>
   <script src="/render.js"></script>
   <script src="/app.js"></script>
+  <script src="/modelCatalog.js"></script>
   <script src="/settings.js"></script>
 <script src="/plugins-ui.js"></script>
 </body>

@@ -20,6 +20,10 @@ export interface ModelRequest {
   messages: Message[];
   tools: ToolSpec[];
   maxTokens: number;
+  /** DeepSeek 的无工具结构化生成，避免推理耗尽重试的输出预算。 */
+  disableThinking?: boolean;
+  /** Require a terminal provider signal before replacing stored context. */
+  requireComplete?: boolean;
   temperature?: number;
   signal?: AbortSignal;
 }
@@ -43,6 +47,8 @@ export type StreamEvent =
 export interface ModelProvider {
   readonly id: string;
   readonly model: string;
+  /** Optional, trusted model metadata already available to the adapter. */
+  modelLimits?(model: string): { contextWindow?: number; maxOutputTokens?: number } | undefined;
   stream(req: ModelRequest): AsyncGenerator<StreamEvent>;
   /** True when the provider ignores `model` (mock). */
   readonly resumable?: boolean;

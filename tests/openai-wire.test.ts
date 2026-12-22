@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { OpenAIProvider } from "../src/providers/openai.ts";
-import { textBlock, userMessage } from "../src/core/types.ts";
+import { userMessage } from "../src/core/types.ts";
 import { ProviderError } from "../src/providers/types.ts";
+import { AnthropicProvider } from "../src/providers/anthropic.ts";
+import { summarizeTranscript } from "../src/context/compaction.ts";
 
 /** 起一个只会吐 SSE 的假 /chat/completions，块按真实实现的分片方式切。 */
 async function withServer(
@@ -12,7 +14,7 @@ async function withServer(
   handler: (chunks: string[]) => Promise<void>,
   opts: { status?: number; headers?: Record<string, string>; body?: string } = {},
 ): Promise<void> {
-  const server = createServer((req, res) => {
+  const server = createServer((_req, res) => {
     if (opts.body !== undefined) {
       res.writeHead(opts.status ?? 200, { "content-type": "application/json", ...(opts.headers ?? {}) });
       res.end(opts.body);
@@ -47,6 +49,18 @@ async function withServer(
 function providerFor(port: string) {
   return new OpenAIProvider({ apiKey: "test-key", baseUrl: "http://127.0.0.1:" + port, model: "gpt-test" });
 }
+
+test("summary: incomplete HTTP streams cannot be committed by either provider", async () => {
+  for (const kind of ["openai", "anthropic"]) {
+    const chunk = kind === "openai" ? { choices: [{ delta: { content: "partial" } }] } :
+      { type: "content_block_delta", delta: { type: "text_delta", text: "partial" } };
+    await withServer(["data: " + JSON.stringify(chunk) + "\n\n"], async ([port]) => {
+      const provider = kind === "openai" ? providerFor(port) :
+        new AnthropicProvider({ apiKey: "fake", baseUrl: "http://127.0.0.1:" + port });
+      assert.equal(await summarizeTranscript(provider, "test", [userMessage("summarise this")]), null);
+    });
+  }
+});
 
 async function collect(p: OpenAIProvider) {
   const events: { type: string; text?: string; message?: { content: unknown[]; stopReason?: string; usage?: unknown } }[] = [];

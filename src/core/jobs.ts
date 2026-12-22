@@ -3,11 +3,29 @@
  * agent loop, but its output still has to reach the model on demand.
  */
 import { spawn, type ChildProcess } from "node:child_process";
+import { realpathSync, statSync } from "node:fs";
+import { backgroundPool, type BackgroundPool } from "./backgroundPool.ts";
 import { shellForPlatform } from "../sandbox/commands.ts";
+import { watchSandboxExit } from "../sandbox/win.ts";
 import { buildSpawnPlan } from "../sandbox/policy.ts";
+import { redactSecrets } from "../util/redact.ts";
 import type { SandboxPolicy } from "../sandbox/paths.ts";
 
-export type JobStatus = "running" | "done" | "failed" | "killed";
+export type JobStatus = "queued" | "running" | "done" | "failed" | "killed";
+
+interface JobOptions {
+  cwd: string;
+  policy: SandboxPolicy;
+  env?: Record<string, string>;
+  signal?: AbortSignal;
+  checkApproval?: () => boolean;
+}
+
+function directoryIdentity(dir: string): string {
+  const resolved = realpathSync.native(dir);
+  const stat = statSync(resolved, { bigint: true });
+  return JSON.stringify([resolved, String(stat.dev), String(stat.ino)]);
+}
 
 export interface Job {
   id: string;
@@ -18,7 +36,12 @@ export interface Job {
   exitCode?: number;
   output: string;
   truncated: boolean;
-  child: ChildProcess;
+  child?: ChildProcess;
+  waitReason?: string;
+  resourceBlocked?: boolean;
+  cancelQueue?: () => void;
+  /** Resolves after the launcher closes and any forced-exit ACL cleanup finishes. */
+  cleanup: Promise<void>;
 }
 
 const MAX_OUTPUT = 200_000;
@@ -27,22 +50,89 @@ const MAX_JOBS = 32;
 
 export class JobManager {
   private jobs = new Map<string, Job>();
+  // A cancelled job can leave the bounded history before its ACL sweep finishes.
+  private pending = new Set<Promise<void>>();
   private seq = 0;
+  private pool: BackgroundPool;
+  onChange?: () => void;
 
-  start(command: string, opts: { cwd: string; policy: SandboxPolicy; env?: Record<string, string> }): Job {
+  constructor(pool = backgroundPool) {
+    this.pool = pool;
+  }
+
+  start(command: string, opts: JobOptions): Job {
+    opts.signal?.throwIfAborted();
+    const snapshot = { ...opts, policy: { ...opts.policy }, env: opts.env && { ...opts.env } };
+    const identity = () => directoryIdentity(snapshot.cwd) + directoryIdentity(snapshot.policy.workspaceRoot);
+    const original = identity();
     const id = "job_" + ++this.seq;
+    // Keep the same promise for callers that begin waiting while still queued.
+    let finish!: () => void;
+    const cleanup = new Promise<void>(resolve => { finish = resolve; });
+    const job: Job = {
+      id, command, startedAt: Date.now(), status: "queued", output: "", truncated: false, cleanup,
+    };
+    this.jobs.set(id, job);
+    const abort = () => { if (job.status === "queued") this.kill(id); };
+    const detach = () => {
+      snapshot.signal?.removeEventListener("abort", abort);
+      delete job.cancelQueue;
+    };
+    const cancel = this.pool.submit({
+      owner: this,
+      waiting: reason => {
+        if (job.waitReason === reason) return;
+        job.waitReason = reason;
+        this.onChange?.();
+      },
+      fail: (message, resourceBlocked) => {
+        detach();
+        finish();
+        job.resourceBlocked = resourceBlocked;
+        job.status = "failed";
+        job.finishedAt = Date.now();
+        job.output = [job.waitReason, redactSecrets(message)].filter(Boolean).join("。");
+        delete job.waitReason;
+        this.evictFinished();
+        this.onChange?.();
+      },
+      launch: () => {
+        detach();
+        snapshot.signal?.throwIfAborted();
+        if (job.waitReason && (identity() !== original || snapshot.checkApproval?.() === false)) {
+          throw new Error("排队期间权限或工作目录已变化，命令未执行，请重新发起请求。");
+        }
+        // A long-lived dev server must not retain the approval closure and turn history.
+        delete snapshot.checkApproval;
+        delete snapshot.signal;
+        delete job.waitReason;
+        return this.spawnJob(job, snapshot).finally(finish);
+      },
+    });
+    if (job.status === "queued") {
+      job.cancelQueue = () => { cancel(); detach(); finish(); };
+      opts.signal?.addEventListener("abort", abort, { once: true });
+    }
+    this.evictFinished();
+    return job;
+  }
+
+  private spawnJob(job: Job, opts: JobOptions): Promise<void> {
     const shell = shellForPlatform();
-    const plan = buildSpawnPlan(command, { cwd: opts.cwd, policy: opts.policy, shell, env: opts.env });
+    const plan = buildSpawnPlan(job.command, { cwd: opts.cwd, policy: opts.policy, shell, env: opts.env });
     const child = spawn(plan.command, plan.args, {
       cwd: opts.cwd,
+      detached: !!plan.leaseRoot, // supervisor handles parent death and ACL cleanup
       env: plan.env as Record<string, string>,
       windowsHide: true,
     });
-    const job: Job = { id, command, startedAt: Date.now(), status: "running", output: "", truncated: false, child };
-    this.jobs.set(id, job);
-    this.evictFinished();
+    const cleanup = watchSandboxExit(child, plan);
+    this.pending.add(job.cleanup);
+    void job.cleanup.then(() => this.pending.delete(job.cleanup));
+    job.status = "running";
+    job.child = child;
 
-    const omission = "\n...[earlier output omitted]...\n";
+    const omission = "\n[earlier output omitted]\n";
     const headLimit = Math.floor((MAX_OUTPUT - omission.length) / 2);
     const tailLimit = MAX_OUTPUT - omission.length - headLimit;
     const safeTail = (chunk: Buffer): string => {
@@ -89,8 +179,10 @@ export class JobManager {
         job.finishedAt = Date.now();
       }
       this.evictFinished();
+      this.onChange?.();
     });
-    return job;
+    this.onChange?.();
+    return cleanup;
   }
 
   get(id: string): Job | undefined {
@@ -101,7 +193,7 @@ export class JobManager {
   private evictFinished(): void {
     if (this.jobs.size <= MAX_JOBS) return;
     const finished = [...this.jobs.values()]
-      .filter((j) => j.status !== "running")
+      .filter((j) => j.status !== "running" && j.status !== "queued")
       .sort((a, b) => a.startedAt - b.startedAt);
     for (const job of finished) {
       if (this.jobs.size <= MAX_JOBS) break;
@@ -115,30 +207,41 @@ export class JobManager {
 
   kill(id: string): boolean {
     const job = this.jobs.get(id);
-    if (!job || job.status !== "running") return false;
+    if (!job) return false;
+    if (job.status === "queued") {
+      job.cancelQueue?.();
+      delete job.waitReason;
+    } else if (job.status !== "running" || !job.child?.kill("SIGKILL")) return false;
     job.status = "killed";
     job.finishedAt = Date.now();
-    job.child.kill("SIGKILL");
     this.evictFinished();
+    this.onChange?.();
     return true;
   }
 
-  killAll(): void {
+  async killAndWait(id: string): Promise<boolean> {
+    const job = this.jobs.get(id);
+    if (!job || !this.kill(id)) return false;
+    await job.cleanup;
+    return true;
+  }
+
+  get busy(): boolean {
+    return this.pending.size > 0 || this.list().some(job => job.status === "running" || job.status === "queued");
+  }
+
+  async killAll(): Promise<void> {
     for (const job of this.jobs.values()) {
-      if (job.status === "running") {
-        job.status = "killed";
-        job.finishedAt = Date.now();
-        job.child.kill("SIGKILL");
-      }
+      if (job.status === "running" || job.status === "queued") this.kill(job.id);
     }
-    this.evictFinished();
+    await Promise.all(this.pending);
   }
 
   async waitFor(id: string, timeoutMs: number): Promise<Job | undefined> {
     const job = this.jobs.get(id);
     if (!job) return undefined;
     const started = Date.now();
-    while (job.status === "running" && Date.now() - started < timeoutMs) {
+    while ((job.status === "running" || job.status === "queued") && Date.now() - started < timeoutMs) {
       await new Promise((r) => setTimeout(r, 100));
     }
     return job;
@@ -150,12 +253,14 @@ export function formatJob(job: Job, full = false): string {
   const head = [
     "job_id=" + job.id,
     "status=" + job.status,
+    job.waitReason ?? "",
     job.exitCode !== undefined ? "exit_code=" + job.exitCode : "",
     "elapsed=" + elapsed.toFixed(1) + "s",
   ]
     .filter(Boolean)
     .join(" ");
-  const body = full ? job.output : job.output.slice(-8000);
+  const safe = redactSecrets(job.output);
+  const body = full ? safe : safe.slice(-8000);
   const note = job.truncated ? "\n[output truncated]" : "";
   return head + "\n" + (body.trim() || "(no output yet)") + note;
 }

@@ -62,7 +62,7 @@ interface Harness {
   stop: () => Promise<void>;
 }
 
-async function boot(root: string, turns: MockTurn[], autoApprove: boolean): Promise<Harness> {
+async function boot(root: string, turns: MockTurn[], autoApprove: boolean, maxConcurrentTurns?: number): Promise<Harness> {
   const session = new Session({
     workspaceRoot: root,
     settings: { permissionMode: "default", sandboxMode: "workspace-write", maxTurns: 8 },
@@ -73,7 +73,7 @@ async function boot(root: string, turns: MockTurn[], autoApprove: boolean): Prom
     approve: async () => "deny",
   });
   await session.init();
-  const server = await startServer({
+  const launch = () => startServer({
     session,
     logger,
     // 与 serve.ts 一致：服务端要能新建会话，也要能从磁盘恢复历史会话。
@@ -92,8 +92,10 @@ async function boot(root: string, turns: MockTurn[], autoApprove: boolean): Prom
     port: 0,
     providerId: "mock",
     autoApprove,
+    maxConcurrentTurns,
   });
 
+  let server = await launch();
   const controller = new AbortController();
   // 首次连接加重试：并行跑大量测试文件时，Windows 上偶发 "fetch failed"
   // （端口刚 listen 就绪、客户端立刻连），那是环境抖动，不是被测逻辑的问题。
@@ -104,10 +106,20 @@ async function boot(root: string, turns: MockTurn[], autoApprove: boolean): Prom
       res = await fetch(server.url + "api/events", { signal: controller.signal });
       break;
     } catch (err) {
-      if (Date.now() > deadline) throw err;
+      if (Date.now() > deadline) {
+        await server.close();
+        throw err;
+      }
+      // 系统随机端口偶尔会命中 fetch 禁用的端口，原地址重试无效。
+      if (err instanceof Error && err.cause instanceof Error && err.cause.message === "bad port") {
+        await server.close();
+        server = await launch();
+        continue;
+      }
       await new Promise((r) => setTimeout(r, 25));
     }
   }
+  if (res.status !== 200) await server.close();
   assert.equal(res.status, 200);
   const events: any[] = [];
   const reader = res.body!.getReader();
@@ -154,6 +166,35 @@ async function waitFor(events: any[], predicate: (e: any) => boolean, label: str
   throw new Error("timed out waiting for " + label + " (got " + events.map((e) => e.type).join(",") + ")");
 }
 
+test("server: SSE reports queued, running and completed background work after turn end", async () => {
+  const root = await tempWorkspace();
+  const h = await boot(root, [
+    { toolCalls: [{ name: "Bash", input: { command: 'node -e "console.log(12345)"', run_in_background: true } }] },
+    { text: "submitted", stopReason: "end_turn" },
+  ], true);
+  const previous = process.env.HARNESS_MIN_FREE_MEMORY_MB;
+  try {
+    process.env.HARNESS_MIN_FREE_MEMORY_MB = String(Math.ceil(os.totalmem() / 2 ** 20) + 1);
+    const res = await fetch(h.server.url + "api/message", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "go" }),
+    });
+    assert.equal(res.status, 202);
+    const event = (status: string) => waitFor(h.events, e => e.type === "jobs" &&
+      e.sessionId === h.session.sessionId && e.jobs[0]?.status === status, status, 12_000);
+    await waitFor(h.events, e => e.type === "turn_end", "turn_end");
+    assert.match((await event("queued")).jobs[0].waitReason, /可用内存/);
+    process.env.HARNESS_MIN_FREE_MEMORY_MB = "1";
+    const running = await event("running");
+    const done = await event("done");
+    assert.equal(running.jobs[0].id, done.jobs[0].id);
+    assert.match(done.jobs[0].outputTail, /12345/);
+  } finally {
+    await h.stop();
+    if (previous === undefined) delete process.env.HARNESS_MIN_FREE_MEMORY_MB;
+    else process.env.HARNESS_MIN_FREE_MEMORY_MB = previous;
+  }
+});
+
 test("server: state endpoint and a full turn over SSE", async () => {
   const root = await tempWorkspace();
   const h = await boot(
@@ -179,12 +220,230 @@ test("server: state endpoint and a full turn over SSE", async () => {
 
     await waitFor(h.events, (e) => e.type === "turn_end", "turn_end");
     assert.ok(h.events.some((e) => e.type === "tool_end" && e.name === "Glob"));
-    assert.ok(h.events.some((e) => e.type === "text_delta"));
+    assert.ok(h.events.some((e) => e.type === "text_delta" && e.sessionId === h.session.sessionId));
     const end = h.events.find((e) => e.type === "turn_end");
     assert.equal(end.state.messages.length >= 4, true);
   } finally {
     await h.stop();
   }
+});
+
+test("server: cancelling queued turns and approvals frees capacity without executing cancelled work", async t => {
+  const h = await boot(await tempWorkspace(), [
+    { toolCalls: [{ name: "Write", input: { file_path: "pending.txt", content: "test" } }] },
+    { text: "done" },
+  ], false, 1);
+  t.after(h.stop);
+  const post = (route: string, body: object) => fetch(h.server.url + "api/" + route, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  const a = h.session.sessionId;
+  const b = (await (await post("sessions", { action: "new" })).json()).sessionId;
+  const c = (await (await post("sessions", { action: "new" })).json()).sessionId;
+  const message = (session: string) => post("message", { text: "go", session });
+  assert.equal((await (await message(a)).json()).queued, false);
+  const first = await waitFor(h.events, e => e.type === "permission_request" && e.sessionId === a, "approval A");
+  assert.equal((await (await message(b)).json()).queued, true);
+  assert.equal((await (await message(c)).json()).queued, true);
+  assert.equal((await message(b)).status, 409);
+  assert.equal((await post("command", { session: b, command: "compact" })).status, 409);
+  const state = await (await fetch(h.server.url + "api/state?session=" + b)).json();
+  assert.equal(state.queued, true);
+  await post("cancel", { session: b });
+  const end = await waitFor(h.events, e => e.type === "turn_end" && e.sessionId === b, "cancel B");
+  assert.equal(end.state.messages.length, 0);
+  assert.equal(end.state.running, false);
+  assert.ok(!h.events.some(e => e.type === "turn_start" && e.sessionId !== a));
+  await post("cancel", { session: a });
+  await waitFor(h.events, e => e.type === "permission_resolved" && e.id === first.id && e.decision === "deny", "cancel A");
+  await waitFor(h.events, e => e.type === "permission_request" && e.sessionId === c, "approval C");
+  assert.ok(!h.events.some(e => e.type === "turn_start" && e.sessionId === b));
+});
+
+test("server: simultaneous streams keep their session IDs even when deltas interleave", async t => {
+  const h = await boot(await tempWorkspace(), [], true, 2);
+  t.after(h.stop);
+  const post = (route: string, body: object) => fetch(h.server.url + "api/" + route, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  const ids = [h.session.sessionId, (await (await post("sessions", { action: "new" })).json()).sessionId];
+  let ready!: () => void;
+  const both = new Promise<void>(resolve => { ready = resolve; });
+  let count = 0;
+  t.mock.method(Session.prototype, "send", async function* (this: Session) {
+    if (++count === 2) ready();
+    await both;
+    yield { type: "thinking_delta", text: this.sessionId };
+    yield { type: "text_delta", text: this.sessionId };
+    yield { type: "text_delta", text: "!" };
+  });
+  await Promise.all(ids.map(session => post("message", { session, text: "test" })));
+  for (const id of ids) {
+    await waitFor(h.events, e => e.type === "turn_end" && e.sessionId === id, "end");
+    const content = (type: string) => h.events.filter(e => e.type === type && e.sessionId === id).map(e => e.text).join("");
+    assert.equal(content("thinking_delta"), id);
+    assert.equal(content("text_delta"), id + "!");
+  }
+});
+
+test("server: reconnect restores outstanding approvals from other sessions and clears resolved ones", async t => {
+  const h = await boot(await tempWorkspace(), [
+    { toolCalls: [{ name: "Write", input: { file_path: "review.txt", content: "ok" } }] },
+    { text: "done" },
+  ], false);
+  t.after(h.stop);
+  const post = (route: string, body: object) => fetch(h.server.url + "api/" + route, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  const reconnect = async () => {
+    const res = await fetch(h.server.url + "api/events", { signal: AbortSignal.timeout(4000) });
+    const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      let buffer = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error("missing state on reconnect");
+        buffer += value;
+        const lines = buffer.split("\n");
+        buffer = lines.pop()!;
+        for (const line of lines) {
+          if (!line.startsWith("data: ")) continue;
+          const event = JSON.parse(line.slice(6));
+          if (event.type === "state") return event;
+        }
+      }
+    } finally {
+      await reader.cancel();
+    }
+  };
+  await post("message", { text: "go" });
+  const perm = await waitFor(h.events, e => e.type === "permission_request", "approval");
+  const other = await (await post("sessions", { action: "new" })).json();
+  const resumed = await reconnect();
+  assert.equal(resumed.state.sessionId, other.sessionId);
+  assert.deepEqual(resumed.pendingApprovals, [perm]);
+  await post("permission", { id: perm.id, decision: "deny" });
+  assert.deepEqual((await reconnect()).pendingApprovals, []);
+});
+
+function approvalClient(h: Harness) {
+  const post = (route: string, body: object) => fetch(h.server.url + "api/" + route, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  let cursor = 0;
+  const next = async (type: string) => {
+    const event = await waitFor(h.events, (e) => e.type === type && h.events.indexOf(e) >= cursor, type);
+    cursor = h.events.indexOf(event) + 1;
+    return event;
+  };
+  return { post, next };
+}
+
+test("server: external memory review shows exact pending data, -y cannot grant it or reuse approval", async t => {
+  const root = await tempWorkspace();
+  const previous = process.env.HARNESS_HOME;
+  const home = await tempWorkspace();
+  process.env.HARNESS_HOME = home;
+  const file = path.join(root, ".harness", "memory.md");
+  await mkdir(path.dirname(file));
+  await writeFile(file, "- external fact 4321\n");
+  const call = { toolCalls: [{ name: "Memory", input: { action: "review" } }] };
+  const h = await boot(root, [call, { text: "done" }, call, { text: "done" }], true);
+  t.after(async () => {
+    await h.stop();
+    if (previous === undefined) delete process.env.HARNESS_HOME;
+    else process.env.HARNESS_HOME = previous;
+    const { rm } = await import("node:fs/promises");
+    for (const folder of [root, home]) await rm(folder, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const { post, next } = approvalClient(h);
+  await post("message", { text: "review" });
+  const notice = await next("notice");
+  assert.match(notice.text, /记忆/);
+  const first = await next("permission_request");
+  assert.equal(first.decision.canRemember, false);
+  assert.match(first.decision.message, /external fact 4321/);
+  await post("permission", { id: first.id, decision: "deny" });
+  await next("turn_end");
+  assert.equal(await readFile(file, "utf8"), "- external fact 4321\n");
+  await post("message", { text: "review again" });
+  const second = await next("permission_request");
+  await post("permission", { id: second.id, decision: "allow" });
+  assert.equal((await next("turn_end")).state.sessionGrants, 0);
+  assert.match(await readFile(file, "utf8"), /\[manual\] external fact 4321/);
+});
+
+test("server: task and session approvals expire at different boundaries and never store the input in the journal", async t => {
+  const root = await tempWorkspace();
+  const call = { toolCalls: [{ name: "Bash", input: { command: "node --version" } }] };
+  const end = { text: "done" };
+  const h = await boot(root, [call, call, end, call, end, call, end, call, end], false);
+  t.after(h.stop);
+  const { post, next } = approvalClient(h);
+  const send = () => post("message", { text: "version" });
+  await send();
+  const task = await next("permission_request");
+  assert.equal(task.decision.canRemember, true);
+  await post("permission", { id: task.id, decision: "task" });
+  const first = (await next("turn_end")).state;
+  assert.equal(first.sessionGrants, 0);
+  assert.equal(first.permissionHistory.at(-1).reason, "task_grant");
+  assert.deepEqual(h.events.filter(e => e.type === "tool_end").map(e => e.result.metadata?.exitCode), [0, 0]);
+  await send();
+  const session = await next("permission_request");
+  await post("permission", { id: session.id, decision: "always" });
+  assert.equal((await next("turn_end")).state.sessionGrants, 1);
+  await send();
+  const third = (await next("turn_end")).state;
+  assert.equal(third.permissionHistory.at(-1).reason, "session_grant");
+  assert.doesNotMatch(JSON.stringify(third.permissionHistory), /node --version/);
+  await post("settings", { revoke: true });
+  await send();
+  const again = await next("permission_request");
+  await post("permission", { id: again.id, decision: "deny" });
+  assert.equal((await next("turn_end")).state.sessionGrants, 0);
+  assert.equal(h.events.filter(e => e.type === "permission_request").length, 3);
+});
+
+test("server: changing rules invalidates a pending request and a prior approval in the same batch", async t => {
+  const root = await tempWorkspace();
+  const files = ["first.txt", "second.txt"];
+  const h = await boot(root, [{ toolCalls: files.map(file_path => ({ name: "Write", input: { file_path, content: "test" } })) }], false);
+  t.after(h.stop);
+  const { post, next } = approvalClient(h);
+  await post("message", { text: "write both" });
+  const first = await next("permission_request");
+  await post("permission", { id: first.id, decision: "always" });
+  const second = await next("permission_request");
+  assert.equal(h.session.approvals.size, 1);
+  assert.equal((await post("rules", { session: h.session.sessionId, deny: ["Write"] })).status, 200);
+  assert.equal((await post("permission", { id: second.id, decision: "allow" })).status, 404);
+  const state = (await next("turn_end")).state;
+  assert.equal(state.sessionGrants, 0);
+  assert.ok(state.permissionHistory.some((r: {reason: string}) => r.reason === "permission_changed"));
+  assert.ok(state.permissionHistory.some((r: {reason: string}) => r.reason === "approval_expired"));
+  for (const file of files) await assert.rejects(readFile(path.join(root, file)), { code: "ENOENT" });
+});
+
+test("server: -y cannot automatically grant or remember a rule prompt; never rejects it without prompting", async t => {
+  const root = await tempWorkspace();
+  const call = { toolCalls: [{ name: "Write", input: { file_path: "confirm.txt", content: "test" } }] };
+  const h = await boot(root, [call, { text: "done" }, call, { text: "done" }], true);
+  t.after(h.stop);
+  const { post, next } = approvalClient(h);
+  await post("rules", { ask: ["Write(confirm.txt)"], allow: ["Write"] });
+  await post("message", { text: "write" });
+  const request = await next("permission_request");
+  assert.equal(request.decision.reason, "rule_ask");
+  assert.equal(request.decision.canRemember, false);
+  await post("permission", { id: request.id, decision: "always" });
+  assert.equal((await next("turn_end")).state.sessionGrants, 0);
+  assert.equal(await readFile(path.join(root, "confirm.txt"), "utf8"), "test");
+  await post("settings", { approvalPolicy: "never", autoApproveEdits: true });
+  await post("message", { text: "repeat" });
+  const state = (await next("turn_end")).state;
+  assert.equal(state.permissionHistory.at(-1).reason, "mode_dont_ask");
+  assert.equal(h.events.filter(e => e.type === "permission_request").length, 1);
 });
 
 test("server: permission request round-trip (allow)", async () => {

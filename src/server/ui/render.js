@@ -13,6 +13,35 @@
 let turnRenderLimit = 40;
 const TURN_PAGE = 40;
 
+const JOB_STATUS_LABEL = { queued: "排队中", running: "运行中", done: "已完成", failed: "失败", killed: "已终止" };
+
+// Job IDs are local to a session. Keep the displayed session even if the user switches tabs.
+function renderJobsPanel(body, session, jobs) {
+  if (!jobs.length) body.appendChild(el("div", "panel-empty", "暂无后台任务。Bash 带 run_in_background 参数即可启动。"));
+  for (const j of jobs) {
+    const card = el("div", "job-card");
+    const top = el("div", "job-top");
+    top.appendChild(el("span", "pill " + j.status, JOB_STATUS_LABEL[j.status] || j.status));
+    top.appendChild(el("span", "job-cmd", j.command));
+    if (j.status === "running" || j.status === "queued") {
+      top.appendChild(button("ghost", j.status === "queued" ? "取消排队" : "终止", async () => {
+        try {
+          const res = await fetch("/api/jobs", {
+            method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ action: "kill", id: j.id, session }),
+          });
+          if (!res.ok || !(await res.json()).ok) notice("任务已结束或无法停止，请检查任务状态。");
+        } catch {
+          notice("未能确认任务是否停止，请检查连接和任务状态。");
+        }
+      }));
+    }
+    card.appendChild(top);
+    card.appendChild(el("pre", "job-out", j.waitReason || (j.outputTail || "").slice(-1200) || "（暂无输出）"));
+    body.appendChild(card);
+  }
+}
+
 /** 切会话/重连时把窗口恢复成首屏大小。 */
 function resetTurnWindow() {
   turnRenderLimit = TURN_PAGE;

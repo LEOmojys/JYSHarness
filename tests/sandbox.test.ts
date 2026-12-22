@@ -7,7 +7,7 @@ import { buildSpawnPlan, detectBackend, scrubEnv } from "../src/sandbox/policy.t
 import { runCommand } from "../src/sandbox/commands.ts";
 import { sandboxEnforcement, guardPath } from "../src/sandbox/paths.ts";
 
-const hasKernelSandbox = process.platform === "win32" && detectBackend().kind === "win-lowil";
+const hasKernelSandbox = process.platform === "win32" && detectBackend().kind === "win-restricted";
 const NODE_WRITE = (file: string) =>
   'node -e "require(String.fromCharCode(102,115)).writeFileSync(process.argv[1], String.fromCharCode(111,107))" ' + JSON.stringify(file);
 
@@ -35,11 +35,12 @@ test("sandbox: the spawn plan carries the kernel limits", () => {
     shell: { cmd: "sh", args: ["-c"] },
   });
   assert.equal(plan.backend.kind, backend.kind);
-  if (backend.kind === "win-lowil") {
+  if (backend.kind === "win-restricted") {
     const args = plan.args.join(" ");
     assert.match(args, /--memory/, "memory cap must be passed");
     assert.match(args, /--procs/, "process cap must be passed");
-    assert.match(args, /--low-integrity/, "integrity level must be lowered");
+    assert.match(args, /--mode workspace-write --parent \d+/);
+    assert.ok(plan.leaseRoot);
     assert.equal(plan.env.TEMP, plan.env.TMP, "TEMP/TMP must point at the sandbox dir");
     assert.match(String(plan.env.TEMP), /\.harness/, "temp stays inside the workspace");
   }
@@ -61,7 +62,7 @@ test("sandbox: writes are contained by the kernel, reads are not", { skip: !hasK
   assert.notEqual(blocked.exitCode, 0, "writing outside the workspace must fail");
   assert.equal(existsSync(outside), false, "no file may appear outside the workspace");
 
-  // 读不设限（低完整性令牌只约束写）——这是明确的边界，不是缺陷
+  // 读不设限（写受限令牌只约束写）——这是明确的边界，不是缺陷
   const { writeFileSync } = await import("node:fs");
   writeFileSync(outside, "readable", "utf8");
   const read = await runCommand('node -e "process.stdout.write(require(String.fromCharCode(102,115)).readFileSync(process.argv[1], String.fromCharCode(117,116,102,56)))" ' + JSON.stringify(outside), {

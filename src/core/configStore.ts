@@ -6,6 +6,8 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { inferContextWindow, validWindow } from "../context/limits.ts";
+export { inferContextWindow };
 
 export type ProviderName = "anthropic" | "openai" | "deepseek" | "compatible" | "mock";
 
@@ -15,23 +17,45 @@ export interface ModelConfig {
   baseUrl?: string;
   /** Env var the key may also come from. */
   apiKeyEnv?: string;
-  /** Context window in tokens; 0 means infer from the model name. */
   contextWindow: number;
+  windowOverride: number;
 }
 
-/** Rough public context windows; only used to pick compaction thresholds. */
-export function inferContextWindow(model: string): number {
-  const table: [RegExp, number][] = [
-    [/gpt-4[.]1/i, 1_000_000],
-    [/gemini/i, 1_000_000],
-    [/claude/i, 200_000],
-    [/o[134](-|$)/i, 200_000],
-    [/gpt-4o|gpt-4-turbo|gpt-5/i, 128_000],
-    [/deepseek|qwen|kimi|moonshot|glm/i, 128_000],
-    [/llama|mistral|mixtral|phi|gemma/i, 32_000],
-  ];
-  for (const [re, size] of table) if (re.test(model)) return size;
-  return 128_000;
+interface WindowSettings {
+  provider?: string;
+  model?: string;
+  contextWindow?: number;
+  contextWindows?: Record<string, number>;
+}
+
+export function windowKey(provider: string, model: string): string {
+  return provider.toLowerCase() + "/" + model.trim();
+}
+
+// Resolve legacy scalar settings against the model selected at their own layer.
+// A zero entry explicitly opts into automatic sizing over a lower-layer pin.
+export function windowOverrides(layers: WindowSettings[]): Record<string, number> {
+  const pins: Record<string, number> = Object.create(null);
+  let provider = "anthropic", model = "";
+  for (const layer of layers) {
+    provider = layer.provider || provider;
+    model = layer.model ?? model;
+    for (const [key, value] of Object.entries(layer.contextWindows ?? {})) {
+      if (value === 0 || validWindow(value)) pins[key] = value;
+    }
+    if (layer.contextWindow === 0 || validWindow(layer.contextWindow)) {
+      const key = windowKey(provider, model || PROVIDER_DEFAULTS[provider as ProviderName]?.model || "");
+      pins[key] = layer.contextWindow;
+    }
+  }
+  return pins;
+}
+
+export function validateBudgetSettings(patch: WindowSettings & { maxTokens?: number }): string | undefined {
+  if (patch.contextWindow !== undefined && patch.contextWindow !== 0 && !validWindow(patch.contextWindow))
+    return "上下文窗口须为至少 2,000 的整数，填 0 恢复自动设置。";
+  if (patch.maxTokens !== undefined && (!Number.isSafeInteger(patch.maxTokens) || patch.maxTokens < 1))
+    return "最大输出 Token 数必须是正整数。";
 }
 
 /** 推理强度。DeepSeek 兼容端点接受 none/minimal/low/medium/high/xhigh/ultra/max。 */
@@ -39,6 +63,8 @@ export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "
 
 export interface BehaviorConfig {
   permissionMode: string;
+  approvalPolicy: "ask" | "never";
+  autoApproveEdits: boolean;
   sandboxMode: string;
   maxTurns: number;
   maxTokens: number;
@@ -75,9 +101,11 @@ export interface ConfigPatch {
   apiKeyEnv?: string;
   /** Only sent when the user types a new key. */
   apiKey?: string;
-  /** 0 / undefined = infer from the model name. */
+  /** Zero clears the pin. An omitted field leaves current settings untouched. */
   contextWindow?: number;
   permissionMode?: string;
+  approvalPolicy?: "ask" | "never";
+  autoApproveEdits?: boolean;
   sandboxMode?: string;
   maxTurns?: number;
   maxTokens?: number;
@@ -210,11 +238,34 @@ export function readSecrets(): Record<string, string> {
   return out;
 }
 
-export function writeSecret(provider: string, apiKey: string): void {
-  const secrets = readSecrets();
+export function writeSecret(provider: string, apiKey: string, baseUrl?: string): void {
+  const secrets = readJson(userSecretsPath());
+  const endpoints = { ...(secrets.modelEndpoints as Record<string, string> | undefined) };
+  if (apiKey.trim() && baseUrl) endpoints[provider] = baseUrl.trim().replace(/\/+$/, "");
+  else delete endpoints[provider];
+  secrets.modelEndpoints = endpoints;
   if (apiKey.trim()) secrets[provider] = apiKey.trim();
   else delete secrets[provider];
   writeJson(userSecretsPath(), secrets, true);
+}
+
+/** A project's settings must never nominate a destination or an environment
+ * variable for automatic discovery using the user's saved credentials. */
+export function discoveryKey(provider: ProviderName, baseUrl: string): string | null {
+  if (!Object.hasOwn(PROVIDER_DEFAULTS, provider) || typeof baseUrl !== "string") return null;
+  const user = readJson(userSettingsPath());
+  const defaults = PROVIDER_DEFAULTS[provider];
+  const local = readJson(userSecretsPath());
+  const bound = (local.modelEndpoints as Record<string, string> | undefined)?.[provider];
+  const userUrl = user.provider === provider && typeof user.baseUrl === "string" ? user.baseUrl : "";
+  const saved = typeof local[provider] === "string" && !!local[provider];
+  const expected = saved && bound ? bound : userUrl || defaults.baseUrl;
+  const requested = (baseUrl.trim() || defaults.baseUrl).replace(/\/+$/, "");
+  if (!expected || expected.replace(/\/+$/, "") !== requested) return null;
+  if (saved) return local[provider] as string;
+  const env = user.provider === provider && typeof user.apiKeyEnv === "string" ? user.apiKeyEnv : defaults.keyEnv;
+  if (provider === "compatible" && !user.apiKeyEnv) return null;
+  return process.env[env] || null;
 }
 
 export function maskKey(key: string | undefined): string | null {
@@ -261,6 +312,9 @@ export function readAppConfig(opts: ReadConfigOptions): AppConfig {
   const provider = (merged.provider ?? "anthropic") as ProviderName;
   const defaults = PROVIDER_DEFAULTS[provider] ?? PROVIDER_DEFAULTS.anthropic;
 
+  const model = String(merged.model || defaults.model);
+  const windowOverride = windowOverrides([user, project, local, cli, managed])[windowKey(provider, model)] ?? 0;
+  const contextWindow = windowOverride || inferContextWindow(model);
   const mcpRaw = (merged.mcpServers ?? {}) as Record<string, any>;
   const mcpServers: McpServerView[] = Object.entries(mcpRaw).map(([name, cfg]) => ({
     name,
@@ -272,17 +326,15 @@ export function readAppConfig(opts: ReadConfigOptions): AppConfig {
   return {
     model: {
       provider,
-      model: merged.model ?? defaults.model,
+      model,
       baseUrl: merged.baseUrl ?? defaults.baseUrl,
       apiKeyEnv: merged.apiKeyEnv ?? defaults.keyEnv,
-      contextWindow: (() => {
-        const explicit = Number(merged.contextWindow);
-        if (explicit > 0) return explicit;
-        return inferContextWindow(String(merged.model ?? defaults.model));
-      })(),
+      contextWindow, windowOverride,
     },
     behavior: {
       permissionMode: merged.permissionMode ?? "default",
+      approvalPolicy: merged.approvalPolicy ?? "ask",
+      autoApproveEdits: merged.autoApproveEdits === true,
       sandboxMode: merged.sandboxMode ?? "workspace-write",
       maxTurns: Number(merged.maxTurns ?? 60),
       maxTokens: Number(merged.maxTokens ?? 8192),
@@ -304,18 +356,40 @@ export function readAppConfig(opts: ReadConfigOptions): AppConfig {
  * Persist a patch. Secrets always go to the user-level secrets file; model and
  * behaviour settings go to the chosen scope (workspace by default).
  */
-export function saveAppConfig(workspaceRoot: string, patch: ConfigPatch): AppConfig {
+export function saveAppConfig(workspaceRoot: string, patch: ConfigPatch, active?: { provider: string; model: string }): AppConfig {
+  const error = validateBudgetSettings(patch);
+  if (error) throw new Error(error);
   const scope = patch.scope === "user" ? "user" : "workspace";
   const file = scope === "user" ? userSettingsPath() : workspaceSettingsPath(workspaceRoot);
   const current = readJson(file);
   const existingProviders = ((current.mcpServers as Record<string, any>) ?? {});
 
+  if (patch.contextWindow !== undefined || patch.model !== undefined || patch.provider) {
+    const inherited = scope === "user" ? {} : readJson(userSettingsPath());
+    const previous = { ...inherited, ...current } as WindowSettings;
+    const pins = { ...((current.contextWindows as Record<string, number>) ?? {}) };
+    const oldProvider = previous.provider || "anthropic";
+    const oldModel = previous.model || PROVIDER_DEFAULTS[oldProvider as ProviderName]?.model || "";
+    if (current.contextWindow === 0 || validWindow(current.contextWindow)) {
+      pins[windowKey(oldProvider, oldModel)] = current.contextWindow;
+      delete current.contextWindow;
+    }
+    if (patch.contextWindow !== undefined) {
+      const provider = patch.provider || active?.provider || oldProvider;
+      const model = (patch.model ?? (patch.provider ? previous.model : active?.model) ?? previous.model)
+        || PROVIDER_DEFAULTS[provider as ProviderName]?.model || "";
+      pins[windowKey(provider, model)] = patch.contextWindow;
+    }
+    if (Object.keys(pins).length) current.contextWindows = pins;
+  }
+  delete current.contextBudget; // Retire the old cap only in the scope being saved.
   if (patch.provider) current.provider = patch.provider;
   if (patch.model !== undefined) current.model = patch.model;
   if (patch.baseUrl !== undefined) current.baseUrl = patch.baseUrl;
   if (patch.apiKeyEnv !== undefined) current.apiKeyEnv = patch.apiKeyEnv;
-  if (patch.contextWindow !== undefined) current.contextWindow = patch.contextWindow;
   if (patch.permissionMode) current.permissionMode = patch.permissionMode;
+  if (patch.approvalPolicy) current.approvalPolicy = patch.approvalPolicy;
+  if (patch.autoApproveEdits !== undefined) current.autoApproveEdits = patch.autoApproveEdits;
   if (patch.sandboxMode) current.sandboxMode = patch.sandboxMode;
   if (patch.maxTurns !== undefined) current.maxTurns = patch.maxTurns;
   if (patch.maxTokens !== undefined) current.maxTokens = patch.maxTokens;
@@ -338,8 +412,12 @@ export function saveAppConfig(workspaceRoot: string, patch: ConfigPatch): AppCon
   }
 
   writeJson(file, current);
-  if (patch.apiKey !== undefined && patch.provider) writeSecret(patch.provider, patch.apiKey);
-  return readAppConfig({ workspaceRoot });
+  const config = readAppConfig({ workspaceRoot });
+  if (patch.apiKey !== undefined && patch.provider) {
+    const endpoint = patch.baseUrl ?? (patch.provider === config.model.provider ? config.model.baseUrl : undefined);
+    writeSecret(patch.provider, patch.apiKey, endpoint || PROVIDER_DEFAULTS[patch.provider as ProviderName]?.baseUrl);
+  }
+  return config;
 }
 
 /** Everything the settings UI needs, with no secret material. */

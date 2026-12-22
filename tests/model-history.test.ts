@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { projectModelHistory } from "../src/context/modelHistory.ts";
-import { estimateMessagesTokens } from "../src/util/tokens.ts";
-import { mkdtemp } from "node:fs/promises";
+import { estimateMessagesTokens, estimatorFor, estimateTokens, extendedBudget } from "../src/util/tokens.ts";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { MockProvider } from "../src/providers/mock.ts";
@@ -10,7 +10,8 @@ import type { ModelRequest } from "../src/providers/types.ts";
 import { Session } from "../src/core/session.ts";
 import { Logger } from "../src/util/log.ts";
 import { emptyRuleSet } from "../src/permissions/rules.ts";
-import { withEphemeral } from "../src/core/query.ts";
+import { queryLoop, withEphemeral } from "../src/core/query.ts";
+import { ReadTool } from "../src/tools/fsTools.ts";
 import type { Message, ToolResultBlock } from "../src/core/types.ts";
 
 function batch(id: number, name = "Read", content = "source data\n".repeat(1_000)): Message[] {
@@ -118,7 +119,6 @@ test("DeepSeek keeps an affordable tool prefix intact and still projects it unde
 
 test("DeepSeek freezes a projected prefix across new tool batches while there is window headroom", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "jys-frozen-prefix-"));
-  const { writeFile } = await import("node:fs/promises");
   await writeFile(path.join(root, "sample.txt"), "a\nb\nc\nd\ne\n");
   const mock = new MockProvider([
     ...Array.from({ length: 5 }, (_, i) => ({ toolCalls: [{ name: "Read", input: { file_path: "sample.txt", offset: i+1, limit: 1 } }] })),
@@ -160,4 +160,54 @@ test("DeepSeek keeps an already-sent prefix when measured input crosses only the
   assert.equal(mock.requests.length,2);
   const [before,after] = mock.requests;
   assert.deepEqual(after!.messages.slice(0,before!.messages.length), before!.messages);
+});
+
+test("measured prefixes require identical messages and never discount fresh dense blocks", () => {
+  const prefix = batch(1);
+  const previous = {view:prefix,raw:6000,input:4000};
+  assert.equal(extendedBudget(previous,[...prefix,...batch(2)],8000,0.6),6032);
+  assert.equal(extendedBudget(previous,[...prefix,...batch(2)],8000,1.5),7032);
+  assert.equal(extendedBudget(previous,batch(1),6000,1),undefined);
+  assert.equal(extendedBudget(previous,prefix.slice(1),6000,1),undefined);
+  assert.equal(extendedBudget(previous,prefix,5999,1),undefined);
+  assert.equal(estimatorFor("compatible","deepseek-flash"),estimateTokens);
+  assert.equal(estimatorFor("deepseek","deepseek-pro"),estimateTokens);
+  const codes = "0123456789,".repeat(500);
+  assert.ok(estimatorFor("deepseek","deepseek-flash")(codes) > estimateTokens(codes)*1.5);
+});
+
+test("query loop preserves a warm measured prefix only when the next request fits", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(),"jys-prefix-usage-"));
+  t.after(() => rm(root,{recursive:true,force:true}));
+  await writeFile(path.join(root,"data.txt"),"x".repeat(5000));
+  const model = "deepseek-flash";
+  for (const [input,cached,keep] of [[2400,2000,true],[2400,0,false],[4500,4000,false],[5500,5200,false]] as const) {
+    const mock = new MockProvider([{toolCalls:[{name:"Read",input:{file_path:"data.txt"}}]},{text:"done"}]);
+    const provider = {id:"deepseek",model,async *stream(req: ModelRequest) {
+      for await (const event of mock.stream(req)) {
+        if (event.type==="done") event.message.usage={inputTokens:input-cached,cacheReadTokens:cached,outputTokens:10};
+        yield event;
+      }
+    }};
+    const messages = Array.from({length:7},(_,i)=>batch(i,"Read","a".repeat(2000))).flat();
+    messages.push({role:"user",content:[{type:"text",text:"review"}]});
+    const logger = new Logger("error");
+    const signal = new AbortController().signal;
+    for await (const _ of queryLoop({
+      provider,model,messages,systemPrompt:"test",ephemeralContext:"runtime",tools:[ReadTool],
+      preloadedToolMap:new Map([["Read",ReadTool]]), contextWindow:8000, maxTurns:2,maxTokens:5000,
+      compaction:{softLimit:5000,targetTokens:3000,microcompactAge:8,keepRecentMessages:12},
+      permission:{mode:"default",rules:emptyRuleSet(),sandboxMode:"workspace-write",workspaceRoot:root},
+      toolContext:{workspaceRoot:root,cwd:root,sandbox:{mode:"workspace-write",workspaceRoot:root},signal,logger,depth:0},
+      logger,sessionId:"budget",signal,approve:async()=>"allow",
+    })) { /* drain */ }
+    assert.equal(mock.requests.length,2);
+    const next = mock.requests[1]!;
+    assert.equal(result(next.messages,0).content.length===2000,keep,"usage "+input+" cached "+cached);
+    if (keep) {
+      const first = mock.requests[0]!.messages;
+      assert.deepEqual(next.messages.slice(0,first.length),first);
+      assert.ok(next.maxTokens>3700 && next.maxTokens<4100);
+    }
+  }
 });

@@ -7,6 +7,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync } from "
 import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 import { guardPath, type SandboxPolicy } from "../sandbox/paths.ts";
+import { redactSecrets } from "../util/redact.ts";
 
 export interface Checkpoint {
   path: string;
@@ -117,7 +118,7 @@ export class CheckpointStore {
       changes.push({
         path: f.path,
         created: f.before === null,
-        diff: diffLines(f.before ?? "", after ?? ""),
+        diff: diffLines(redactSecrets(f.before ?? ""), redactSecrets(after ?? "")),
       });
     }
     return changes;

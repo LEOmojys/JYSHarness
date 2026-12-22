@@ -12,6 +12,7 @@ import type { Message } from "../src/core/types.ts";
 import type { HarnessEvent } from "../src/core/query.ts";
 import {
   buildSummaryPrompt,
+  applySummary,
   compactCheap,
   contextTokens,
   deriveCompaction,
@@ -22,6 +23,7 @@ import {
   summarizeTranscript,
   summaryBudgetChars,
 } from "../src/context/compaction.ts";
+import { estimateTokens } from "../src/util/tokens.ts";
 
 const logger = new Logger("error");
 const txt = (t: string) => ({ type: "text" as const, text: t });
@@ -230,4 +232,111 @@ test("summarizeTranscript: returns null when the provider fails", async () => {
   const provider = new MockProvider([{ error: { kind: "auth", message: "no key" } }]);
   const out = await summarizeTranscript(provider, "mock-1", [msg("user", [txt("x")])]);
   assert.equal(out, null);
+});
+
+test("compaction: a task followed by many tools stays verbatim through both summary and fallback", () => {
+  const history = bigHistory();
+  const request = msg("user", [txt("Do not rename login"), { type: "image", mediaType: "image/png", data: "AA==" }]);
+  history.splice(5, 0, request);
+  history.push({ ...msg("user", [txt("budget reminder")]), isMeta: true });
+  const split = splitForSummary(history, 4);
+  assert.ok(!split.older.includes(request));
+  for (const kept of [applySummary(split, msg("user", [txt("note")])), snip(history, 4).messages]) {
+    assert.equal(kept.filter(m => m === request).length, 1);
+    assert.equal(kept[0], history[0]);
+    assert.ok(kept.includes(history.at(-2)!));
+    assert.equal(repairToolPairs(kept).stubbedUses, 0);
+    assert.equal(repairToolPairs(kept).droppedResults, 0);
+  }
+});
+
+test("compaction: truncated or disconnected summary never becomes a handoff", async () => {
+  const history = bigHistory();
+  const capped = new MockProvider([{ text: "half written", stopReason: "max_tokens" }]);
+  let output = 0;
+  assert.equal(await summarizeTranscript(capped, "mock", history, {
+    onUsage: usage => { output += usage.outputTokens; },
+  }), null);
+  assert.equal(output, 90);
+  const disconnected = { id: "broken", model: "m", async *stream() {
+    yield { type: "text_delta" as const, text: "unfinished" };
+  } };
+  assert.equal(await summarizeTranscript(disconnected, "m", history), null);
+});
+
+test("compaction: mixed Chinese summary input and output fit a small window, including focus", async () => {
+  const provider = new MockProvider([{ text: "handoff" }]);
+  const history = [msg("user", [txt("收费下限" + "测试记录".repeat(6000) + "最后一条")])];
+  await summarizeTranscript(provider, "mock", history, {
+    contextWindow: 4000, focus: "请保留所有的文件名", maxChars: summaryBudgetChars(4000),
+  });
+  const req = provider.requests[0]!;
+  assert.ok(contextTokens(req.messages) + estimateTokens(req.system) + req.maxTokens <= 4000);
+  assert.match(JSON.stringify(req.messages), /收费下限.*最后一条/);
+  assert.match(JSON.stringify(req.messages), /请保留所有的文件名/);
+});
+
+test("manual compaction: a focus that fills the window leaves history untouched", async () => {
+  const { session, provider } = await makeSession(await tempWorkspace(), []);
+  const history = bigHistory();
+  session.messages = history;
+  const result = await session.compactNow("保留编号".repeat(1500));
+  assert.match(result.warning ?? "", /compact/);
+  assert.equal(provider.requests.length, 0);
+  assert.equal(session.messages, history);
+});
+
+test("manual compaction: a clear during summary never restores obsolete history", async () => {
+  const { session } = await makeSession(await tempWorkspace(), [{ text: "late", delayMs: 15 }]);
+  session.messages = bigHistory();
+  const pending = session.compactNow();
+  session.clear();
+  const result = await pending;
+  assert.deepEqual(session.messages, []);
+  assert.deepEqual(result.applied, []);
+});
+
+test("manual compaction: avoid overwriting short history with a larger summary", async () => {
+  const { session } = await makeSession(await tempWorkspace(), [{ text: "expanded ".repeat(1000) }]);
+  const history = [msg("user", [txt("x".repeat(8000))]), msg("assistant", [txt("done")]), msg("user", [txt("follow up")])];
+  session.messages = history;
+  assert.deepEqual((await session.compactNow()).applied, []);
+  assert.deepEqual(session.messages, history);
+});
+
+test("compaction: exact count can prevent a premature destructive pass", async () => {
+  const { session, provider } = await makeSession(await tempWorkspace(), [{ text: "done" }]);
+  provider.tokensPerRequest = 2400;
+  session.messages = bigHistory();
+  const events = await collect(session.send("finish", new AbortController().signal));
+  assert.equal(events.filter(e => e.type === "compaction").length, 0);
+  assert.equal(provider.requests.length, 1);
+  assert.match(JSON.stringify(session.messages), /output 0 y{900}/);
+});
+
+test("compaction: tools count towards occupancy, calibration resets on model change", async () => {
+  const { session, provider } = await makeSession(await tempWorkspace(), []);
+  const breakdown = session.contextBreakdown();
+  assert.equal(session.contextUsage().used, breakdown.system + breakdown.tools + breakdown.messages);
+  for (let i = 0; i < 3; i++) session.calibrator.record(500, 250);
+  assert.equal(session.calibrator.factor(), 0.5);
+  session.setProvider(provider, "different-model");
+  assert.equal(session.calibrator.factor(), 1);
+});
+
+test("compaction: a long tool log preserves the last diagnostic in the summary prompt", () => {
+  const prompt = buildSummaryPrompt([msg("user", [res("build", "start build" + "y".repeat(60_000) + "ERR: missing file")])]);
+  assert.match(prompt, /start build/);
+  assert.match(prompt, /ERR: missing file/);
+  assert.ok(prompt.length < 2000);
+});
+
+test("compaction: adaptive tail leaves space for new work without splitting the last tool pair", () => {
+  const history = bigHistory();
+  const split = splitForSummary(history, 12, 1000);
+  assert.ok(split.tail.length < 12);
+  assert.ok(split.tail.includes(history.at(-1)!));
+  assert.ok(split.tail.includes(history.at(-2)!));
+  assert.equal(repairToolPairs(split.tail).droppedResults, 0);
+  assert.equal(repairToolPairs(split.older).stubbedUses, 0);
 });

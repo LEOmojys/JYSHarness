@@ -1,3 +1,4 @@
+import { diagnostics } from "./excerpts.ts";
 /**
  * 输出截断（工具结果、命令输出共用）。
  *
@@ -19,11 +20,12 @@ export function truncateOutput(
   const headChars = Math.floor(limit * 0.55);
   const tailChars = Math.max(1, Math.floor(limit * 0.3));
   const omitted = content.length - headChars - tailChars;
+  const middle = diagnostics(content.slice(headChars, content.length - tailChars), Math.min(800, Math.floor(limit * 0.15) - 64));
   const NL = String.fromCharCode(10);
   const marker =
     NL + NL + "[... " + omitted + " of " + content.length + " chars omitted ...]" + NL + NL;
   return {
-    content: content.slice(0, headChars) + marker + content.slice(content.length - tailChars),
+    content: content.slice(0, headChars) + marker + middle + content.slice(content.length - tailChars),
     truncated: true,
   };
 }

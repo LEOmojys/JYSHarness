@@ -1,11 +1,13 @@
 /** 超长会话验证：连续触发多次压缩，检查上下文不爆、最近消息不丢、检查点可恢复。 */
-import { mkdtempSync, readFileSync } from "node:fs";
-import os from "node:os";
+import { readFileSync } from "node:fs";
+import { testWorkspace } from "./testWorkspace.ts";
 import path from "node:path";
 import { Session } from "../src/core/session.ts";
 import { emptyRuleSet } from "../src/permissions/rules.ts";
 import { Logger } from "../src/util/log.ts";
 import { SessionStore } from "../src/session/store.ts";
+import { SUMMARY_SYSTEM } from "../src/context/compaction.ts";
+import type { ModelRequest } from "../src/providers/types.ts";
 
 const NL = String.fromCharCode(10);
 const logger = new Logger("error");
@@ -16,17 +18,19 @@ const check = (name: string, ok: boolean, detail = "") => {
 };
 
 const WINDOW = 8000; // 故意很小的窗口，逼出多次压缩
-const root = mkdtempSync(path.join(os.tmpdir(), "jys-long-"));
+const root = testWorkspace("long");
 const store = new SessionStore(path.join(root, ".harness", "sessions"));
 
 // 假 provider：每次回一大段，保证上下文长得快；摘要请求也走它
 let calls = 0;
+let summaryCalls = 0;
 const provider = {
   id: "bulk",
   model: "bulk-1",
-  async *stream(req: { messages: { role: string }[] }) {
+  async *stream(req: ModelRequest) {
     calls++;
-    const isSummary = JSON.stringify(req.messages).includes("Summarize") || JSON.stringify(req.messages).includes("summary");
+    const isSummary = req.system === SUMMARY_SYSTEM;
+    if (isSummary) summaryCalls++;
     const text = isSummary ? "SUMMARY: 之前完成了若干轮对话。" : "第 " + calls + " 轮回答：" + "内容".repeat(400);
     yield { type: "text_delta" as const, text: text.slice(0, 40) };
     yield { type: "done" as const, message: { role: "assistant" as const, content: [{ type: "text" as const, text }], stopReason: "end_turn" as const } };
@@ -37,7 +41,7 @@ const session = new Session({
   workspaceRoot: root,
   settings: { permissionMode: "bypassPermissions", sandboxMode: "workspace-write", maxTurns: 60, maxTokens: 512 },
   rules: emptyRuleSet(),
-  provider: provider as never,
+  provider,
   model: "bulk-1",
   logger,
   approve: async () => "allow",
@@ -58,9 +62,11 @@ for (let i = 0; i < TURNS; i++) {
   for (const ev of evs) {
     if (ev.type === "compaction") compactions.push({ applied: ev.applied ?? [], before: ev.tokensBefore ?? 0, after: ev.tokensAfter ?? 0 });
   }
-  maxTokens = Math.max(maxTokens, session.contextTokens());
+  maxTokens = Math.max(maxTokens, session.contextBreakdown().used);
 }
 
+check("摘要调用次数与成功摘要一致", summaryCalls > 0 && summaryCalls === compactions.filter(c =>
+  c.applied.some(step => step.startsWith("summarize("))).length, summaryCalls + " 次");
 check("确实触发了多次压缩", compactions.length >= 2, compactions.length + " 次: " + compactions.map((c) => c.applied.join("+")).join(" | ").slice(0, 120));
 check("压缩确实降低了 token", compactions.every((c) => c.after <= c.before), JSON.stringify(compactions.map((c) => c.before + "->" + c.after)));
 check("上下文从未超过窗口", maxTokens <= WINDOW, "峰值 " + maxTokens + " / 窗口 " + WINDOW);
@@ -72,9 +78,11 @@ const id = session.sessionId;
 const raw = readFileSync(path.join(root, ".harness", "sessions", id + ".jsonl"), "utf8");
 const lines = raw.split(NL).filter(Boolean);
 let bad = 0;
-for (const line of lines) { try { JSON.parse(line); } catch { bad++; } }
-const compacts = lines.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter((o) => o && o.type === "compact");
-check("转录里每个压缩检查点都落盘了", compacts.length >= 2, "compact 行 " + compacts.length + " / 总行 " + lines.length);
+let checkpoints = 0;
+for (const line of lines) {
+  try { if (JSON.parse(line)?.type === "compact") checkpoints++; } catch { bad++; }
+}
+check("转录里每个压缩检查点都落盘了", checkpoints > 0 && checkpoints === compactions.length, "compact 行 " + checkpoints + " / 总行 " + lines.length);
 check("文件没有坏行", bad === 0, "坏行 " + bad);
 
 const reloaded = await store.load(id);
@@ -86,7 +94,7 @@ const resumed = new Session({
   workspaceRoot: root,
   settings: { permissionMode: "bypassPermissions", sandboxMode: "workspace-write", maxTurns: 4, maxTokens: 256 },
   rules: emptyRuleSet(),
-  provider: provider as never,
+  provider,
   model: "bulk-1",
   logger,
   approve: async () => "allow",
@@ -114,7 +122,7 @@ check(
   assistantEvents > 0 && doneReason === "completed",
   "本轮助手消息 " + assistantEvents + " 条，done=" + doneReason + "，消息 " + beforeCount + " -> " + resumed.messages.length + (compactedRounds ? "（压缩 " + compactedRounds + " 次）" : ""),
 );
-check("压缩后的历史仍然在窗口内", resumed.contextTokens() <= WINDOW, resumed.contextTokens() + " / " + WINDOW);
+check("压缩后的历史仍然在窗口内", resumed.contextBreakdown().used <= WINDOW, resumed.contextBreakdown().used + " / " + WINDOW);
 
 const failed = results.filter((r) => !r.ok);
 console.log(NL + "=== " + (results.length - failed.length) + "/" + results.length + " 通过 ===");

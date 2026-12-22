@@ -11,6 +11,18 @@ dist/
 .idea/
 .vscode/
 *.local.json
+.env
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+
+# 本地实验数据
+/docs/context-*.json
 
 # ---- 日志与临时文件 ----
 *.log

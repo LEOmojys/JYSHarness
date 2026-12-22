@@ -35,7 +35,7 @@ export type HarnessEvent =
       decision: PermissionDecision;
     }
   | { type: "permission_denied"; id: string; toolName: string; decision: PermissionDecision }
-  | { type: "compaction"; applied: string[]; tokensBefore: number; tokensAfter: number }
+  | { type: "compaction"; applied: string[]; tokensBefore: number; tokensAfter: number; viewOnly?: boolean }
   | {
       type: "usage";
       usage: Usage;
@@ -61,4 +61,4 @@ export type HarnessEvent =
   | { type: "subagent_end"; id: string; label: string; ok: boolean; steps: number }
   | { type: "done"; reason: TerminalReason; turns: number; error?: string };
 
-export type ApprovalOutcome = "allow" | "deny" | "always";
+export type ApprovalOutcome = "allow" | "deny" | "task" | "always";

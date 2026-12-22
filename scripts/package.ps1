@@ -27,11 +27,35 @@ Write-Host "JYSHarness $version -> $app"
 if (Test-Path $app) { Remove-Item -Recurse -Force $app }
 New-Item -ItemType Directory -Force -Path $app | Out-Null
 
-# application files (the project has zero runtime deps, so no node_modules)
+# Application files. The optional TypeScript parser is copied separately below.
 foreach ($name in @("src", "docs", "examples", "scripts\templates", "scripts\sandbox", "jys.cmd", "jys.ps1", "package.json", "README.md", "QUICKSTART.md", "ARCHITECTURE.md", "DESKTOP.md", "PLUGINS.md")) {
   $from = Join-Path $root $name
   if (-not (Test-Path $from)) { continue }
   Copy-Item -Recurse -Force $from (Join-Path $app $name)
+}
+
+# Only the parser bundle and notices are needed. No package manager is required at runtime.
+$typescript = Join-Path $root "node_modules\typescript"
+if (Test-Path (Join-Path $typescript "lib\typescript.js")) {
+  $parser = Join-Path $app "node_modules\typescript"
+  New-Item -ItemType Directory -Force -Path (Join-Path $parser "lib") | Out-Null
+  foreach ($entry in @("lib\typescript.js", "package.json", "LICENSE.txt", "ThirdPartyNoticeText.txt")) {
+    Copy-Item -LiteralPath (Join-Path $typescript $entry) -Destination (Join-Path $parser $entry)
+  }
+} else {
+  Write-Warning "TypeScript not installed. JS/TS conflict review will use text evidence only."
+}
+
+# Optional isolated JS behavior probes. Keep the WASM files and package notices together.
+foreach ($name in @("quickjs-emscripten", "quickjs-emscripten-core", "@jitl\quickjs-ffi-types",
+    "@jitl\quickjs-wasmfile-release-sync", "@jitl\quickjs-wasmfile-debug-sync",
+    "@jitl\quickjs-wasmfile-release-asyncify", "@jitl\quickjs-wasmfile-debug-asyncify")) {
+  $from = Join-Path $root "node_modules\$name"
+  if (Test-Path $from) {
+    $target = Join-Path $app "node_modules\$name"
+    New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
+    Copy-Item -Recurse -Force $from $target
+  }
 }
 
 # launcher templates are real files on purpose: generating them by string

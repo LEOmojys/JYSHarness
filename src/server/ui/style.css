@@ -100,7 +100,7 @@ button { font-family: inherit; cursor: pointer; }
 .job-cmd { font-family: var(--mono); font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .job-out { font-family: var(--mono); font-size: 10.5px; color: #58635d; max-height: 120px; overflow: auto; margin-top: 6px; white-space: pre-wrap; }
 .pill { font-family: var(--mono); font-size: 10px; padding: 1px 6px; border-radius: 20px; border: 1px solid var(--border); color: var(--muted); }
-.pill.running { color: var(--amber); border-color: rgba(210,153,34,.5); }
+.pill.running, .pill.queued { color: var(--amber); border-color: rgba(210,153,34,.5); }
 .pill.done { color: var(--green); border-color: rgba(63,185,80,.4); }
 .pill.failed, .pill.killed { color: var(--red); border-color: rgba(248,81,73,.4); }
 
@@ -204,7 +204,7 @@ select { background: var(--panel-2); color: var(--text); border: 1px solid var(-
 .modal h3 { margin: 0; font-size: 15px; }
 .muted { color: var(--muted); } .small { font-size: 11.5px; }
 .perm-input { background: #f5f6f4; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-family: var(--mono); font-size: 11.5px; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; margin: 14px 0 8px; }
-.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 
 .palette-backdrop { display: grid; place-items: start center; padding-top: 12vh; }
 .palette-box { width: min(560px, 92vw); background: var(--panel); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; box-shadow: 0 24px 60px rgba(27,31,25,.13); }
@@ -241,6 +241,15 @@ select { background: var(--panel-2); color: var(--text); border: 1px solid var(-
 .settings-section { margin-bottom: 18px; }
 .settings-section h4 { margin: 0 0 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .09em; color: var(--muted); }
 .form-row { display: grid; grid-template-columns: 108px minmax(0, 1fr); align-items: center; gap: 10px; margin-bottom: 8px; }
+.form-row[hidden], .model-advice[hidden] { display: none; }
+.catalog-row select { flex: 1 1 155px; min-width: 0; }
+.catalog-row button, .advice-title button { flex: none; white-space: nowrap; }
+.catalog-status { line-height: 1.6; overflow-wrap: anywhere; }
+.model-advice { margin: 0 0 12px 118px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--panel); font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
+.advice-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.model-spec { color: var(--muted); margin: 4px 0 2px; }
+@media (max-width: 640px) { .model-advice { margin-left: 0; } }
 .form-row > label { font-size: 12px; color: var(--muted); }
 .form-row input[type="text"], .form-row input[type="password"], .form-row input[type="number"], .form-row select {
   width: 100%; background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
@@ -434,7 +443,9 @@ select { background: var(--panel-2); color: var(--text); border: 1px solid var(-
 .topbar .ghost:hover, .session-options summary:hover { background: var(--panel-2); }
 .session-options { position: relative; }
 .session-options summary { cursor: pointer; color: var(--text); padding: 5px 8px; border-radius: 6px; }
-.options-sheet { position: absolute; z-index: 35; right: 0; top: calc(100% + 6px); width: 240px; background: white; border: 1px solid var(--border); border-radius: 12px; padding: 16px; box-shadow: 0 8px 30px #25262319; display: grid; gap: 5px; }
+.options-sheet { max-height: calc(100dvh - 110px); overflow-y: auto; position: absolute; z-index: 35; right: 0; top: calc(100% + 6px); width: 240px; background: white; border: 1px solid var(--border); border-radius: 12px; padding: 16px; box-shadow: 0 8px 30px #25262319; display: grid; gap: 5px; }
+#modeHint { line-height: 1.5; margin-bottom: 5px; }
+.permission-record { display: grid; gap: 3px; padding: 8px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; font-size: 12px; }
 .options-sheet label { color: var(--muted); font-size: 12px; }
 .options-sheet select { width: 100%; padding: 6px; margin-bottom: 5px; }
 .options-actions { display: flex; border-top: 1px solid var(--border); padding-top: 5px; }

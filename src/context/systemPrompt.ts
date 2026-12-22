@@ -5,6 +5,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { skillsPromptSection, type SkillMeta } from "../core/skills.ts";
 import { memorySection } from "../core/memory.ts";
+import { redactSecrets } from "../util/redact.ts";
+import { guardPath } from "../sandbox/paths.ts";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 
@@ -24,7 +26,9 @@ export interface ProjectDoc {
 
 function readDoc(root: string, abs: string): ProjectDoc | null {
   try {
-    const raw = readFileSync(abs, "utf8");
+    const checked = guardPath(abs, { access: "read", policy: { mode: "read-only", workspaceRoot: root } });
+    if (checked.decision) return null;
+    const raw = redactSecrets(readFileSync(checked.resolved, "utf8"));
     const content = raw.length > MAX_SINGLE_DOC_CHARS ? raw.slice(0, MAX_SINGLE_DOC_CHARS) + "\n...(truncated)" : raw;
     if (!content.trim()) return null;
     return { path: abs, relPath: path.relative(root, abs).split(path.sep).join("/"), content: content.trim() };
@@ -101,6 +105,7 @@ function gitContext(root: string): string | null {
 }
 
 export interface SystemPromptOptions {
+  onMemoryWarning?: (message: string) => void;
   workspaceRoot: string;
   cwd: string;
   model: string;
@@ -142,6 +147,7 @@ export function buildSystemPrompt(opts: SystemPromptOptions): string {
       "   exactly what you need and why.",
       "8. Reply in the language the user writes in. Be concise: no preamble, no summary of",
       "   what you just did unless asked.",
+      "9. [REDACTED] hides sensitive values. Never substitute it for a real value or reconstruct a hidden credential.",
     ].join("\n"),
   );
 
@@ -189,10 +195,10 @@ export function buildSystemPrompt(opts: SystemPromptOptions): string {
     );
   }
 
-  const memory = memorySection(opts.workspaceRoot);
+  const memory = memorySection(opts.workspaceRoot, opts.onMemoryWarning);
   if (memory) parts.push(memory);
 
-  return parts.join("\n\n");
+  return redactSecrets(parts.join("\n\n"));
 }
 
 /**

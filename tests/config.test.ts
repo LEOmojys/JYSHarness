@@ -8,6 +8,7 @@ import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { Session } from "../src/core/session.ts";
+import { loadSettings } from "../src/core/config.ts";
 import { MockProvider } from "../src/providers/mock.ts";
 import { emptyRuleSet } from "../src/permissions/rules.ts";
 import { Logger } from "../src/util/log.ts";
@@ -247,7 +248,7 @@ test("server: config validation rejects nonsense", async () => {
 test("window: thresholds derive from the model context window", async () => {
   const { deriveCompaction } = await import("../src/context/compaction.ts");
   const big = deriveCompaction(200_000);
-  assert.equal(big.softLimit, 150_000);
+  assert.equal(big.softLimit, 180_000);
   assert.equal(big.targetTokens, 80_000);
   assert.equal(big.keepRecentMessages, 12);
 
@@ -266,7 +267,9 @@ test("window: inferred from the model name", async () => {
   assert.equal(inferContextWindow("gpt-4.1"), 1_000_000);
   assert.equal(inferContextWindow("deepseek-chat"), 128_000);
   assert.equal(inferContextWindow("llama-3-8b"), 32_000);
-  assert.equal(inferContextWindow("unknown-model"), 128_000);
+  assert.equal(inferContextWindow("unknown-model"), 32_000);
+  assert.equal(inferContextWindow("deepseek-flash"), 1_000_000);
+  assert.equal(inferContextWindow("deepseek/deepseek-v4-flash"), 1_000_000);
 });
 
 test("window: a live session recomputes its compaction thresholds", async () => {
@@ -284,15 +287,18 @@ test("window: a live session recomputes its compaction thresholds", async () => 
 
   // 未显式设置时，跟随模型名推断
   assert.equal(session.contextWindow, 128_000);
-  assert.equal(session.compaction.softLimit, 96_000);
+  assert.equal(session.compaction.softLimit, 115_200);
 
   session.setContextWindow(8_000);
   assert.equal(session.contextWindow, 8_000);
   assert.equal(session.compaction.softLimit, 6_000);
   assert.equal(session.compaction.targetTokens, 3_200);
 
-  // 显式设置后，换模型不会覆盖它
+  // 旧模型的手动值不能跟到另一个模型，切回来时仍保留。
   session.setProvider(new MockProvider([]), "claude-sonnet-4-5");
+  assert.equal(session.contextWindow, 200_000);
+  assert.equal(session.windowOverride, 0);
+  session.setProvider(new MockProvider([]), "deepseek-chat");
   assert.equal(session.contextWindow, 8_000);
   assert.equal(session.compaction.softLimit, 6_000);
 
@@ -309,7 +315,7 @@ test("window: persisted in settings and pushed to live sessions", async () => {
 
     // 未设置时按模型推断
     saveAppConfig(ws, { scope: "workspace", contextWindow: 0 });
-    assert.equal(readAppConfig({ workspaceRoot: ws }).model.contextWindow, 128_000);
+    assert.equal(readAppConfig({ workspaceRoot: ws }).model.contextWindow, 32_000);
 
     const { server, session } = await bootServer(ws);
     try {
@@ -320,7 +326,7 @@ test("window: persisted in settings and pushed to live sessions", async () => {
       });
       assert.equal(res.status, 200);
       assert.equal(session.contextWindow, 24_000);
-      assert.equal(session.compaction.softLimit, 18_000);
+      assert.equal(session.compaction.softLimit, 21_600);
 
       const state = await (await fetch(server.url + "api/state")).json();
       assert.equal(state.contextWindow, 24_000);
@@ -328,6 +334,98 @@ test("window: persisted in settings and pushed to live sessions", async () => {
     } finally {
       await server.close();
     }
+  });
+});
+
+test("window: legacy pins survive switching, CLI overrides and scoped resets", async () => {
+  await withHome(async () => {
+    const ws = await tempRoot();
+    const cfg = () => readAppConfig({ workspaceRoot: ws }).model;
+    await writeFile(userSettingsPath(), JSON.stringify({
+      provider: "deepseek", model: "deepseek-flash", contextWindow: 1_024_000, contextBudget: 256_000, maxTokens: 384_000,
+    }));
+    assert.ok(!Object.hasOwn(cfg(), "contextBudget"));
+    assert.ok(!Object.hasOwn(loadSettings(ws).settings, "contextBudget"));
+    assert.equal(loadSettings(ws).settings.contextWindow, 1_024_000);
+    assert.equal(loadSettings(ws, { model: "other" }).settings.contextWindow, 0);
+    saveAppConfig(ws, { scope: "user", provider: "compatible", model: "deepseek-flash", contextWindow: 8_000 });
+    assert.equal(cfg().contextWindow, 8_000);
+    assert.ok(!Object.hasOwn(JSON.parse(await readFile(userSettingsPath(), "utf8")), "contextBudget"));
+    saveAppConfig(ws, { scope: "user", provider: "deepseek", model: "deepseek-flash" });
+    assert.equal(cfg().windowOverride, 1_024_000);
+    saveAppConfig(ws, { contextWindow: 0 });
+    assert.equal(cfg().windowOverride, 0);
+    assert.equal(cfg().contextWindow, 1_000_000);
+    assert.equal(loadSettings(ws).settings.contextWindow, 0);
+    saveAppConfig(ws, { model: "deepseek-chat", contextWindow: 16_000 });
+    assert.equal(cfg().contextWindow, 16_000);
+    saveAppConfig(ws, { model: "deepseek-flash" });
+    assert.equal(cfg().windowOverride, 0);
+    saveAppConfig(ws, { model: "deepseek-chat" });
+    assert.equal(cfg().windowOverride, 16_000);
+    assert.equal(loadSettings(ws).settings.contextWindow, 16_000);
+  });
+});
+
+test("window: adapter, manual override and model switch each determine the full window", async () => {
+  const provider = Object.assign(new MockProvider([]), {
+    modelLimits: (model: string) => model === "large" ? { contextWindow: 900_000 } : undefined,
+  });
+  const session = new Session({
+    workspaceRoot: await tempRoot(), settings: {}, rules: emptyRuleSet(), provider, model: "large",
+    logger, approve: async () => "deny",
+  });
+  assert.equal(session.contextWindow, 900_000);
+  assert.equal(session.compaction.softLimit, 810_000);
+  assert.equal(session.compaction.targetTokens, 360_000);
+  session.setContextWindow(50_000);
+  assert.equal(session.compaction.softLimit, 45_000);
+  session.setContextWindow(0);
+  assert.equal(session.compaction.softLimit, 810_000);
+  session.setProvider(provider, "small");
+  assert.equal(session.contextWindow, 32_000);
+  assert.equal(session.compaction.softLimit, 28_800);
+});
+
+test("window: project settings stay local, zero unpins live, invalid changes do not persist", async () => {
+  await withHome(async () => {
+    const a = await tempRoot(), b = await tempRoot();
+    const make = (root = a) => new Session({
+      workspaceRoot: root, settings: loadSettings(root).settings, rules: emptyRuleSet(),
+      provider: new MockProvider([]), model: "mock-1", logger, approve: async () => "deny",
+    });
+    const first = make();
+    await first.init();
+    const server = await startServer({ session: first, logger, port: 0, providerId: "mock",
+      makeSession: async root => make(root), autoApprove: true });
+    const post = (route: string, data: object) => fetch(server.url + "api/" + route, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data),
+    });
+    try {
+      const second = await (await post("workspace", { path: b })).json();
+      assert.equal(second.contextWindow, 128_000);
+      const patch = { session: first.sessionId, scope: "workspace" };
+      const saved = await post("config", { ...patch, contextWindow: 80_000, contextBudget: 16_000 });
+      assert.equal(saved.status, 200);
+      assert.equal(first.contextWindow, 80_000);
+      assert.equal(first.compaction.softLimit, 72_000);
+      assert.equal(make().contextWindow, 80_000);
+      const other = async () => (await fetch(server.url + "api/state?session=" + second.sessionId)).json();
+      assert.equal((await other()).contextWindow, 128_000);
+      assert.equal((await other()).contextTrigger, 115_200);
+      assert.equal((await post("config", { scope: "user", contextWindow: 48_000 })).status, 200);
+      assert.equal((await other()).contextWindow, 48_000);
+      assert.equal(first.contextWindow, 80_000);
+      for (const bad of [{ contextWindow: -1 }, { contextWindow: 3000.5 }, { maxTokens: 0 }, { contextWindow: "9000" }]) {
+        assert.equal((await post("config", { ...patch, ...bad })).status, 400);
+      }
+      assert.equal(make().contextWindow, 80_000);
+      const reset = await (await post("config", { ...patch, contextWindow: 0 })).json();
+      assert.equal(reset.config.model.windowOverride, 0);
+      assert.equal(first.contextWindow, 128_000);
+      assert.equal(first.compaction.softLimit, 115_200);
+      assert.equal(make().contextWindow, 128_000);
+    } finally { await server.close(); }
   });
 });
 

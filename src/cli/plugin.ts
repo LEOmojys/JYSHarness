@@ -1,5 +1,5 @@
 /** `jys plugin new|list|test` — scaffold and inspect project plugins. */
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { inspectPlugins, loadPlugins, setPluginEnabled } from "../plugins/loader.ts";

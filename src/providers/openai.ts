@@ -11,7 +11,6 @@ import type {
 import {
   classifyHttpError,
   parseRetryAfter,
-  ProviderError,
   sseLines,
   type ModelProvider,
   type ModelRequest,
@@ -74,7 +73,9 @@ export class OpenAIProvider implements ModelProvider {
       tool_choice: "auto",
       max_tokens: req.maxTokens,
       temperature: req.temperature,
-      ...(this.reasoningEffort ? { reasoning_effort: this.reasoningEffort } : {}),
+      ...(this.id === "deepseek" && req.disableThinking && !req.tools.length
+        ? { thinking: { type: "disabled" } }
+        : this.reasoningEffort ? { reasoning_effort: this.reasoningEffort } : {}),
       stream: true,
       stream_options: { include_usage: true },
     };
@@ -185,6 +186,9 @@ export class OpenAIProvider implements ModelProvider {
       content.push(block);
     }
 
+    if (req.requireComplete && finish !== "stop" && finish !== "length") {
+      throw new Error("Summary stream ended without a normal finish reason");
+    }
     const stopReason =
       finish === "tool_calls" || calls.size > 0
         ? "tool_use"

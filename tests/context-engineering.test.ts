@@ -1,4 +1,5 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
+import { rmSync } from "node:fs";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -13,6 +14,9 @@ import { addMemory, readMemoryEntries } from "../src/core/memory.ts";
 import { buildSystemPrompt } from "../src/context/systemPrompt.ts";
 import { buildDefaultRegistry } from "../src/tools/index.ts";
 
+const home = mkdtempSync(path.join(os.tmpdir(), "jys-ctx-home-"));
+process.env.HARNESS_HOME = home;
+after(() => rmSync(home, { recursive: true, force: true }));
 const logger = new Logger("error");
 
 async function makeSession(root: string, turns: { text: string }[]) {

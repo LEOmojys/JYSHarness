@@ -13,7 +13,7 @@ import { shutdownHosts } from "../src/plugins/host/client.ts";
 const NL = String.fromCharCode(10);
 
 /** 造一个工作区 + 一个插件；isolation 决定工具在哪执行。 */
-function setup(isolation: string): { ws: string; loaded: Awaited<ReturnType<typeof loadPlugins>> } {
+function setup(isolation: string): string {
   const ws = mkdtempSync(path.join(os.tmpdir(), "jys-agent-"));
   const dir = path.join(ws, ".harness", "plugins", "plug");
   mkdirSync(dir, { recursive: true });
@@ -26,16 +26,16 @@ function setup(isolation: string): { ws: string; loaded: Awaited<ReturnType<type
       "    name: 'PlugVersion', description: 'returns version',",
       "    inputSchema: { type: 'object', properties: {} },",
       "    isReadOnly: true, isConcurrencySafe: () => true,",
-      "    call: async () => ({ content: 'plug-v1-' + '" + isolation + "' }),",
+      "    call: async () => ({ content: 'plug-v1' }),",
       "  });",
       "}",
     ].join(NL) + NL,
     "utf8",
   );
-  return { ws, loaded: { tools: [], skills: [], promptSections: [], hooks: {}, errors: [], runtimes: [], warnings: [], plugins: [] } };
+  return ws;
 }
 
-async function runAgent(ws: string, isolation: string): Promise<{ visible: boolean; toolName: string; content: string; done: string }> {
+async function runAgent(ws: string): Promise<{ visible: boolean; toolName: string; content: string; done: string }> {
   const logger = new Logger("error");
   const loaded = await loadPlugins(ws, logger);
   const provider = new MockProvider([
@@ -71,24 +71,7 @@ async function runAgent(ws: string, isolation: string): Promise<{ visible: boole
 for (const isolation of ["in-process", "process"]) {
   test("agent loop: a plugin tool is visible, executed, and its result reaches the model (" + isolation + ")", async () => {
     shutdownHosts();
-    const { ws } = setup(isolation);
-    // setup() 只建目录；真正加载在这里
-    const dir = path.join(ws, ".harness", "plugins", "plug");
-    writeFileSync(
-      path.join(dir, "index.ts"),
-      [
-        "export function activate(api) {",
-        "  api.registerTool({",
-        "    name: 'PlugVersion', description: 'returns version',",
-        "    inputSchema: { type: 'object', properties: {} },",
-        "    isReadOnly: true, isConcurrencySafe: () => true,",
-        "    call: async () => ({ content: 'plug-v1' }),",
-        "  });",
-        "}",
-      ].join(NL) + NL,
-      "utf8",
-    );
-    const res = await runAgent(ws, isolation);
+    const res = await runAgent(setup(isolation));
     assert.equal(res.visible, true, "插件工具必须出现在模型可见的工具列表里");
     assert.equal(res.toolName, "PlugVersion", "模型发起的调用应命中插件工具");
     assert.equal(res.content, "plug-v1", "工具结果必须回传到会话");

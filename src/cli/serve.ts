@@ -47,19 +47,21 @@ export async function runServe(argv: string[], desktop: boolean): Promise<void> 
   ): Promise<Session> => {
     const root = workspaceRoot ?? runtime.session.workspaceRoot;
     const { loaded, settings } = loadRuntimeSettings(args, root, logger);
+    const primary = runtime.session.workspaceRoot === root;
     const fresh = new Session({
       workspaceRoot: root,
       sessionId: resume?.sessionId,
       resumeMessages: resume?.resumeMessages,
       settings,
+      managedPermissions: loaded.managedPermissions,
       rules: loaded.rules,
-      provider: runtime.resolved.provider,
-      model: runtime.resolved.model,
+      provider: primary ? runtime.session.provider : runtime.resolved.provider,
+      model: primary ? runtime.session.model : runtime.resolved.model,
       logger,
       approve: async () => "deny",
       hooks: settings.hooks,
       compaction: settings.compaction,
-      contextWindow: settings.contextWindow,
+      contextWindow: settings.contextWindows ? undefined : settings.contextWindow,
       enableSubagent: settings.enableSubagent !== false && !args.noSubagent,
     });
     if (mcp.tools.length) fresh.setExtensionTools(mcp.tools);
@@ -115,7 +117,7 @@ export async function runServe(argv: string[], desktop: boolean): Promise<void> 
   console.log(paint.dim("  model    ") + runtime.resolved.model + paint.dim(" (" + runtime.resolved.provider.id + ")"));
   console.log(paint.dim("  workspace") + " " + runtime.session.workspaceRoot);
   console.log(paint.dim("  session  ") + runtime.session.sessionId);
-  console.log(paint.dim("  approval ") + (args.yes ? "auto-approve (-y)" : "interactive (in the UI)"));
+  console.log(paint.dim("  approval ") + (args.yes ? "auto-approve ordinary prompts (-y)" : "interactive (in the UI)"));
   if (runtime.resolved.provider.id === "unconfigured") {
     console.log(paint.yellow("  未配置模型：打开窗口右上角【设置】填写服务商与 API Key 即可开始，无需重启。"));
   }

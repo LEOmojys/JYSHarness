@@ -13,12 +13,10 @@ let pendingImages = []; // { mediaType, data, name }
 
 const BEHAVIOR_LABEL = { deny: "拒绝", ask: "询问", allow: "允许" };
 
-const JOB_STATUS_LABEL = { running: "运行中", done: "已完成", failed: "失败", killed: "已终止" };
-
 const SANDBOX_LABEL = {
   "read-only": "只读",
   "workspace-write": "工作区可写",
-  "danger-full-access": "完全放行",
+  "danger-full-access": "沙箱关闭",
 };
 
 const REASON_LABEL = {
@@ -38,13 +36,28 @@ function reasonLabel(reason) {
 
 /** 权限决策的原因码 -> 中文说明（服务端返回的 message 是给开发者看的）。 */
 const PERMISSION_REASON_TEXT = {
+  credential_deny: "禁止文件工具访问私钥或凭据存储。",
+  sensitive_read: "可能包含敏感配置，仅可单次批准。已识别的凭据会脱敏，其他内容可能发送给模型。",
+  external_read: "读取工作区外的文件需要单次确认，内容可能发送给模型。",
   hardcoded_deny: "该操作被硬编码策略禁止，无法通过配置放行。",
   rule_deny: "被规则拒绝。",
   rule_ask: "规则要求确认。",
   tool_check_deny: "工具自身的安全检查拒绝了该操作。",
   tool_check_ask: "该操作超出常规范围，需要确认。",
   rule_allow: "符合放行规则。",
-  mode_bypass: "当前为完全放行模式。",
+  mode_bypass: "高自主模式允许常规操作。",
+  auto_safe_command: "命令分类为低风险。",
+  auto_needs_review: "当前操作需要确认。",
+  approved_task: "已批准本次任务内相同的请求",
+  approved_session: "已批准本会话内相同的请求",
+  approved_once: "单次批准",
+  task_grant: "复用任务授权",
+  session_grant: "复用会话授权",
+  approval_denied: "审批拒绝或超时",
+  approval_expired: "审批失效",
+  approval_cancelled: "任务取消，审批已终止",
+  permission_changed: "权限或目标已变化",
+  hook_deny: "钩子拒绝",
   mode_accept_edits: "当前模式会自动接受文件编辑。",
   mode_plan_deny: "计划模式为只读。",
   mode_dont_ask: "当前为不询问模式，需要确认的操作一律拒绝。",
@@ -95,7 +108,8 @@ function renderSessions() {
     const title = el("span", "s-title", s.title || "（空会话）");
     title.title = s.title || "";
     item.appendChild(title);
-    if (s.running) item.appendChild(el("span", "s-dot"));
+    if (s.queued) item.appendChild(el("span", "pill", "排队中"));
+    else if (s.running) item.appendChild(el("span", "s-dot"));
     const del = button("icon-btn s-del", "×", (e) => {
       e.stopPropagation();
       confirmDeleteSession(s);
@@ -226,23 +240,7 @@ function renderPanel() {
   }
 
   if (activePanel === "jobs") {
-    const jobs = state.jobs || [];
-    if (!jobs.length) body.appendChild(el("div", "panel-empty", "暂无后台任务。Bash 带 run_in_background 参数即可启动。"));
-    for (const j of jobs) {
-      const card = el("div", "job-card");
-      const top = el("div", "job-top");
-      top.appendChild(el("span", "pill " + j.status, JOB_STATUS_LABEL[j.status] || j.status));
-      top.appendChild(el("span", "job-cmd", j.command));
-      if (j.status === "running") {
-        top.appendChild(button("ghost", "终止", async () => {
-          await fetch("/api/jobs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "kill", id: j.id }) });
-        }));
-      }
-      card.appendChild(top);
-      const out = el("pre", "job-out", (j.outputTail || "").slice(-1200) || "（暂无输出）");
-      card.appendChild(out);
-      body.appendChild(card);
-    }
+    renderJobsPanel(body, state.sessionId, state.jobs || []);
     return;
   }
 
@@ -263,24 +261,46 @@ function renderPanel() {
 }
 
 async function saveRules(next) {
+  const session = state.sessionId;
   const res = await fetch("/api/rules", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(next),
+    body: JSON.stringify({ ...next, session }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     notice("规则被拒绝：" + (err.error || res.status));
     return;
   }
-  state.ruleArrays = await res.json();
+  const saved = await res.json();
+  if (state.sessionId !== session) return;
+  state.ruleArrays = saved;
   renderPanel();
 }
 
 function rulesEditor() {
   const box = el("div", "rules-editor");
   const draft = state.ruleArrays || { allow: [], deny: [], ask: [] };
-  const hint = el("div", "panel-empty", "保存到 .jysharness/settings.json，并立即对所有运行中的会话生效。");
+  const journal = el("details");
+  journal.appendChild(el("summary", "", "最近权限决策 · " + (state.permissionHistory || []).length));
+  for (const item of (state.permissionHistory || []).slice().reverse()) {
+    const row = el("div", "permission-record");
+    row.appendChild(el("strong", "", new Date(item.at).toLocaleTimeString() + " · " + item.tool + " · " + BEHAVIOR_LABEL[item.behavior]));
+    row.appendChild(el("span", "muted", (item.origin === "subagent" ? "子任务 · " : "") + (PERMISSION_REASON_TEXT[item.reason] || item.reason)));
+    journal.appendChild(row);
+  }
+  box.appendChild(journal);
+  const inherited = (state.rules || []).filter(rule => rule.source !== "project");
+  if (inherited.length) {
+    const other = el("details");
+    other.appendChild(el("summary", "", "其他来源的生效规则 · " + inherited.length));
+    for (const rule of inherited) {
+      other.appendChild(el("div", "permission-record", rule.source + " · " + BEHAVIOR_LABEL[rule.behavior] + " · " + rule.text));
+    }
+    box.appendChild(other);
+  }
+  box.appendChild(button("ghost", "撤销临时授权（会话 " + (state.sessionGrants || 0) + " 条）", () => setSetting({ revoke: true })));
+  const hint = el("div", "panel-empty", "规则保存到当前项目。拒绝优先，强制询问须逐次批准。修改规则会清除临时授权。");
   box.appendChild(hint);
 
   for (const behavior of ["deny", "ask", "allow"]) {
@@ -457,6 +477,13 @@ async function fillQuickProjects(box) {
   }
 }
 
+function renderTurnStatus(running, queued) {
+  $("statusDot").className = "dot" + (running ? " busy" : "");
+  $("stopBtn").classList.toggle("hidden", !running);
+  $("stopBtn").textContent = queued ? "取消排队" : "停止";
+  $("sendBtn").disabled = !!running;
+}
+
 function renderState(next) {
   state = next;
   $("brandSub").textContent = next.provider + " · " + next.sessionId.slice(-6);
@@ -471,7 +498,12 @@ function renderState(next) {
     fileError = "";
   }
   $("sandboxTag").textContent = SANDBOX_LABEL[next.sandbox] || next.sandbox;
-  $("modeSelect").value = next.mode;
+  const policy = visiblePolicy(next.mode, next.approvalPolicy, next.autoApproveEdits);
+  $("modeSelect").value = policy.mode;
+  $("approvalSelect").value = policy.approvalPolicy;
+  $("editsSelect").value = policy.autoApproveEdits ? "auto" : "ask";
+  $("editsSelect").disabled = policy.mode === "plan" || policy.mode === "bypassPermissions" || next.sandbox === "read-only";
+  $("modeHint").textContent = modeDescription(policy.mode, next.sandbox);
   $("agentModeSelect").value = next.agentMode || "default";
   $("sandboxSelect").value = next.sandbox;
   // 模式是"想要什么"，enforcement 是"实际有什么"：沙箱没装上时必须让人看见。
@@ -485,9 +517,7 @@ function renderState(next) {
       $("sandboxSelect").title = "文件沙箱 — " + enf.note;
     }
   }
-  $("statusDot").className = "dot" + (next.running ? " busy" : "");
-  $("stopBtn").classList.toggle("hidden", !next.running);
-  $("sendBtn").disabled = !!next.running;
+  renderTurnStatus(next.running, next.queued);
   renderStatsChip(next);
   $("costLabel").textContent = "$" + (next.cost ? next.cost.totalUsd.toFixed(4) : "0.0000");
   if (next.cost && next.cost.cacheHitRate > 0) {
@@ -631,6 +661,15 @@ function scheduleDeltaFlush() {
 
 function handleEvent(ev) {
   const sid = ev.sessionId || (ev.state && ev.state.sessionId);
+  if (ev.type === "state" && ev.pendingApprovals) syncPermissions(ev.pendingApprovals);
+  if (state && sid && ["turn_queued", "turn_start", "turn_end"].includes(ev.type)) {
+    const entry = state.sessions?.find(s => s.id === sid);
+    if (entry) {
+      entry.running = ev.type !== "turn_end";
+      entry.queued = ev.type === "turn_queued";
+      renderSessions();
+    }
+  }
   // 审批事件必须跨会话显示：它对应一个正在阻塞的工具调用。
   // 以前这里对所有事件做 sessionId 过滤，切到别的会话后审批永远不弹，
   // 10 分钟后服务端自动 deny，整轮白跑且没有任何提示。
@@ -641,10 +680,14 @@ function handleEvent(ev) {
     case "state":
       renderState(ev.state);
       break;
+    case "turn_queued":
     case "turn_start":
-      $("statusDot").className = "dot busy";
-      $("sendBtn").disabled = true;
-      $("stopBtn").classList.remove("hidden");
+      liveUsageSeen = { input: 0, output: 0, read: 0, create: 0 };
+      if (state) {
+        state.running = true;
+        state.queued = ev.type === "turn_queued";
+      }
+      renderTurnStatus(true, ev.type === "turn_queued");
       liveText = null;
       break;
     case "thinking_delta": {
@@ -700,7 +743,7 @@ function handleEvent(ev) {
       showPermission(ev);
       break;
     case "permission_resolved":
-      hidePermission();
+      hidePermission(ev.id);
       break;
     case "compaction": {
       const label = (ev.applied || []).length ? ev.applied.join("+") : "无需压缩";
@@ -735,7 +778,8 @@ function handleEvent(ev) {
       }
       break;
     case "usage": {
-      // 运行中就更新用量（以前只在 turn_end 刷一次）。      if (!state || !state.stats) break;
+      // 运行中就更新用量（以前只在 turn_end 刷一次）。
+      if (!state || !state.stats) break;
       const st = state.stats;
       const now = [ev.totalInput || 0, ev.totalOutput || 0, ev.cacheRead || 0, ev.cacheCreation || 0];
       const prev = [liveUsageSeen.input, liveUsageSeen.output, liveUsageSeen.read, liveUsageSeen.create];
@@ -911,12 +955,38 @@ function notice(text) {
   scrollToBottom();
 }
 
+function visiblePolicy(mode, approvalPolicy, autoApproveEdits) {
+  return {
+    mode: mode === "acceptEdits" || mode === "dontAsk" ? "default" : mode,
+    approvalPolicy: mode === "dontAsk" ? "never" : approvalPolicy || "ask",
+    autoApproveEdits: mode === "acceptEdits" || !!autoApproveEdits,
+  };
+}
+
+function modeDescription(mode, sandbox) {
+  const hint = {
+    default: "普通读取免审批，其他操作按规则处理。",
+    plan: "仅开放只读工具。退出规划后恢复原编辑偏好。",
+    auto: "本地规则自动识别低风险命令，其他按需审批。",
+    bypassPermissions: "常规操作自动批准。强制限制和明确的询问仍生效。",
+  };
+  return hint[mode] + (sandbox === "read-only" ? " 文件写入已禁用。" : sandbox === "danger-full-access" ? " 系统沙箱已关闭，仍检查分级读取和凭据保护。" : "");
+}
+
+function changePolicy(patch) {
+  return setSetting({ ...visiblePolicy(state.mode, state.approvalPolicy, state.autoApproveEdits), ...patch });
+}
+
 async function setSetting(patch) {
-  await fetch("/api/settings", {
+  const response = await fetch("/api/settings", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ ...patch, session: state ? state.sessionId : undefined }),
   });
+  if (!response.ok) {
+    notice((await response.json().catch(() => ({}))).error || "设置未保存");
+    if (state) renderState(state);
+  }
 }
 
 /* ---------------- command palette ---------------- */
@@ -930,9 +1000,9 @@ const COMMANDS = [
   { cmd: "/files", desc: "打开文件面板", run: () => { activePanel = "files"; renderPanel(); } },
   { cmd: "/todos", desc: "打开待办面板", run: () => { activePanel = "todos"; renderPanel(); } },
   { cmd: "/jobs", desc: "打开后台任务面板", run: () => { activePanel = "jobs"; renderPanel(); } },
-  { cmd: "模式：计划", desc: "只读的计划模式", run: () => setSetting({ mode: "plan" }) },
-  { cmd: "模式：自动接受编辑", desc: "文件编辑不再询问", run: () => setSetting({ mode: "acceptEdits" }) },
-  { cmd: "模式：默认", desc: "敏感操作前询问", run: () => setSetting({ mode: "default" }) },
+  { cmd: "模式：计划", desc: "只读的计划模式", run: () => changePolicy({ mode: "plan" }) },
+  { cmd: "模式：自动接受编辑", desc: "文件编辑不再询问", run: () => changePolicy({ mode: "default", autoApproveEdits: true }) },
+  { cmd: "模式：默认", desc: "敏感操作前询问", run: () => changePolicy({ mode: "default", autoApproveEdits: false }) },
   { cmd: "沙箱：只读", desc: "禁止写入文件系统", run: () => setSetting({ sandbox: "read-only" }) },
   { cmd: "沙箱：工作区可写", desc: "仅允许写工作区内文件", run: () => setSetting({ sandbox: "workspace-write" }) },
 ];
@@ -1041,6 +1111,7 @@ document.addEventListener("DOMContentLoaded", () => {
   $("compactBtn").addEventListener("click", () => command("compact"));
   $("drawerClose").addEventListener("click", closeDrawer);
   $("allowBtn").addEventListener("click", () => answer("allow"));
+  $("taskBtn").addEventListener("click", () => answer("task"));
   $("alwaysBtn").addEventListener("click", () => answer("always"));
   $("denyBtn").addEventListener("click", () => answer("deny"));
   $("confirmOk").addEventListener("click", () => void runConfirm());
@@ -1048,7 +1119,9 @@ document.addEventListener("DOMContentLoaded", () => {
   $("confirmModal").addEventListener("click", (e) => {
     if (e.target === $("confirmModal")) closeConfirm();
   });
-  $("modeSelect").addEventListener("change", (e) => setSetting({ mode: e.target.value }));
+  $("modeSelect").addEventListener("change", (e) => changePolicy({ mode: e.target.value }));
+  $("approvalSelect").addEventListener("change", (e) => changePolicy({ approvalPolicy: e.target.value }));
+  $("editsSelect").addEventListener("change", (e) => changePolicy({ autoApproveEdits: e.target.value === "auto" }));
   $("agentModeSelect").addEventListener("change", (e) => setSetting({ agentMode: e.target.value }));
   $("sandboxSelect").addEventListener("change", (e) => setSetting({ sandbox: e.target.value }));
   document.querySelectorAll("#panelTabs button").forEach((b) =>
@@ -1161,7 +1234,7 @@ let appConfig = null;
 const MODEL_PRESETS = {
   anthropic: ["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"],
   openai: ["gpt-4.1", "gpt-4o", "o3-mini"],
-  deepseek: ["deepseek-chat", "deepseek-reasoner"],
+  deepseek: ["deepseek-flash", "deepseek-v4-pro", "deepseek-chat", "deepseek-reasoner"],
   compatible: [],
   mock: ["mock-1"],
 };
@@ -1455,6 +1528,8 @@ async function refreshWorktrees() {
 
 async function createWorktreeFromPicker() {
   const input = $("wsWtName");
+  const criteria = $("wsWtRequirements");
+  const requirements = (criteria?.value || "").split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   const name = (input.value || "").trim();
   if (!name) {
     notice("先填一个任务名，例如 fix-login");
@@ -1463,7 +1538,7 @@ async function createWorktreeFromPicker() {
   const res = await fetch("/api/worktrees", {
     method: "POST",
     headers: { "content-type": "application/json; charset=utf-8" },
-    body: JSON.stringify({ action: "create", name, base: (($("wsWtBase") || {}).value || "").trim() || undefined }),
+    body: JSON.stringify({ action: "create", name, requirements, base: (($("wsWtBase") || {}).value || "").trim() || undefined }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -1471,6 +1546,7 @@ async function createWorktreeFromPicker() {
     return;
   }
   input.value = "";
+  if (criteria) criteria.value = "";
   closeWorkspacePicker();
   if (data.state) renderState(data.state);
   notice("已创建并切换到工作树 " + data.branch + (data.copied && data.copied.length ? "（已复制 " + data.copied.join(", ") + "）" : ""));

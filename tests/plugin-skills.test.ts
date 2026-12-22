@@ -33,7 +33,7 @@ function writeSkill(ws: string, name: string, description: string, body: string)
   return dir;
 }
 
-function makeSession(ws: string, turns: unknown[], pluginResult?: Awaited<ReturnType<typeof loadPlugins>>) {
+function makeSession(ws: string, turns: unknown[]) {
   const provider = new MockProvider(turns as never);
   const session = new Session({
     workspaceRoot: ws,
@@ -94,7 +94,7 @@ test("plugin: a throwing plugin is isolated and reported", async () => {
   assert.deepEqual(loaded.promptSections, ["GOOD SECTION"]);
 
   // 会话照常可用
-  const { session } = makeSession(ws, [{ text: "ok" }], loaded);
+  const { session } = makeSession(ws, [{ text: "ok" }]);
   await session.init();
   session.applyPlugins(loaded);
   const events = await drain(session.send("go", new AbortController().signal));

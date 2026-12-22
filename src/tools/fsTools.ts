@@ -1,14 +1,16 @@
+import { MAX_PAGE, readPage, searchText } from "./textWindow.ts";
 import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { globSync, readdirSync, statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { guardPath, isInside, realResolve } from "../sandbox/paths.ts";
 import { num, str, bool, type Tool, type ToolContext } from "./types.ts";
 import { lookupRead, storeRead } from "../util/readCache.ts";
+import { protectedRead } from "../sandbox/readPolicy.ts";
+import { restrictedSearchPath } from "../permissions/rules.ts";
+import { REDACTED, redactSecrets } from "../util/redact.ts";
 import type { PermissionDecision } from "../permissions/engine.ts";
 
 const IGNORED_DIRS = new Set([".git", "node_modules", "dist", "build", ".harness", ".next", "target", "__pycache__"]);
-const MAX_READ_LINES = 2000;
-const DEFAULT_READ_CHARS = 8_000;
 let tmpSeq = 0;
 
 /**
@@ -44,13 +46,14 @@ export const ReadTool: Tool = {
   name: "Read",
   description:
     "Read a text file from the filesystem. Returns line-numbered content. " +
-    "Use offset/limit for large files; always read a file before editing it. " +
+    "Use offset/limit for large files. Continue long lines with the returned offset and column. Read before editing. " +
     "Prefer this over reading files through the shell (cat/type/Get-Content).",
   inputSchema: {
     type: "object",
     properties: {
       file_path: { type: "string", description: "Absolute or workspace-relative path." },
-      offset: { type: "number", description: "1-based first line to return." },
+      offset: { type: "integer", minimum: 1, description: "1-based first line to return." },
+      column: { type: "integer", minimum: 1, description: "1-based UTF-16 column after masking. Use with limit=1 for a 2k-character excerpt, or omit limit for larger pages." },
       limit: { type: "number", description: "Maximum lines. Without a limit, returns a page (~8k characters); continue at the reported offset." },
     },
     required: ["file_path"],
@@ -64,41 +67,23 @@ export const ReadTool: Tool = {
     const info = await stat(abs).catch(() => null);
     if (!info) return { content: "Error: file not found: " + abs, isError: true };
     if (info.isDirectory()) return { content: "Error: path is a directory: " + abs, isError: true };
-    if (info.size > 5_000_000) {
-      return { content: "Error: file too large (" + info.size + " bytes); use Grep to locate the region.", isError: true };
+    if (!info.isFile()) return { content: "Error: expected a regular file", isError: true };
+    const offset = Math.max(1, Math.floor(num(input,"offset",1)));
+    const limit = input.limit === undefined ? 0 : Math.max(1,Math.floor(num(input,"limit",2000)));
+    const column = Math.max(1,Math.floor(num(input,"column",1)));
+    ctx.signal?.throwIfAborted();
+    const targeted = column > 1 && limit === 1;
+    const maxPage = Math.min(targeted ? 2048 : MAX_PAGE, Math.max(2, (ctx.resultBudget ?? 50_000) - abs.length - 256));
+    const cached = lookupRead(abs,offset,limit,info.mtimeMs,info.size,column,maxPage);
+    if (cached) return { content:cached.content, metadata:{ lines:cached.total, cached:true, next:cached.next } };
+    try {
+      const page = await readPage(abs,info.size,offset,limit,column,ctx.signal,maxPage);
+      storeRead({path:abs,offset,limit,column,maxPage,mtimeMs:info.mtimeMs,size:info.size,...page});
+      return { content:page.content, metadata:{ lines:page.total, next:page.next } };
+    } catch (e) {
+      if (ctx.signal?.aborted) throw e;
+      return { content:"Error reading file: " + String(e), isError:true };
     }
-    const offset = Math.max(1, num(input, "offset", 1));
-    const limit = Math.max(1, num(input, "limit", MAX_READ_LINES));
-    // Default paged reads and explicit line windows must not share a cache entry.
-    const cacheLimit = input.limit === undefined ? 0 : limit;
-
-    // 同一文件 + 同样的窗口 + 同样的 mtime/size 才算命中，改过就重读。
-    const cached = lookupRead(abs, offset, cacheLimit, info.mtimeMs, info.size);
-    if (cached) {
-      return { content: cached.content, metadata: { lines: cached.total, cached: true } };
-    }
-
-    const text = (await readFile(abs, "utf8")).replace(/^\uFEFF/, "");
-    const lines = text.split("\n").map((line) => line.replace(/\r$/, ""));
-    const total = lines.length;
-    const start = Math.min(offset, total);
-    let end = Math.min(start + limit - 1, total);
-    const out: string[] = [];
-    let chars = 0;
-    for (let i = start; i <= end; i++) {
-      const line = i + "\t" + lines[i - 1];
-      if (cacheLimit === 0 && out.length && chars + line.length > DEFAULT_READ_CHARS) {
-        end = i - 1;
-        break;
-      }
-      out.push(line);
-      chars += line.length + 1;
-    }
-    const header = "<file path=\"" + abs + "\" lines=" + start + "-" + end + " of " + total + ">";
-    const footer = end < total ? "</file>\n(truncated: " + (total - end) + " more lines; continue with offset=" + (end + 1) + ")" : "</file>";
-    const content = header + "\n" + out.join("\n") + "\n" + footer;
-    storeRead({ path: abs, offset, limit: cacheLimit, mtimeMs: info.mtimeMs, size: info.size, total, content });
-    return { content, metadata: { lines: total } };
   },
 };
 
@@ -121,6 +106,16 @@ export const WriteTool: Tool = {
     const raw = str(input, "file_path");
     const abs = realResolve(path.isAbsolute(raw) ? raw : path.resolve(ctx.cwd, raw));
     const content = str(input, "content");
+    const info = await stat(abs).catch(() => null);
+    if (info && info.size > 5_000_000) {
+      return { content: "Blocked: cannot overwrite a file larger than 5MB from a partial read. Write to a new file.", isError: true };
+    }
+    if (content.includes(REDACTED)) {
+      const existing = info?.isFile() ? await readFile(abs, "utf8") : "";
+      if (redactSecrets(existing) !== existing) {
+        return { content: "Blocked: masked values cannot replace credentials. Use Edit on non-sensitive lines.", isError: true };
+      }
+    }
     ctx.checkpoints?.record(abs);
     await mkdir(path.dirname(abs), { recursive: true });
     await writeFileAtomic(abs, content);
@@ -175,7 +170,7 @@ export const EditTool: Tool = {
     const abs = realResolve(path.isAbsolute(raw) ? raw : path.resolve(ctx.cwd, raw));
     const info = await stat(abs).catch(() => null);
     if (!info) return { content: "Error: file not found: " + abs, isError: true };
-    // 和 Read 一样设上限：没有 stat/上限时，Edit 一个 2GB 日志会先把进程读爆
+    // 和 Write 一样设上限：没有 stat/上限时，Edit 一个 2GB 日志会先把进程读爆
     //（checkpoints.record 与 commitCall 还会各整读一遍）。
     if (info.size > 5_000_000) {
       return { content: "Error: file too large (" + info.size + " bytes); edit only works on files under 5MB.", isError: true };
@@ -192,6 +187,9 @@ export const EditTool: Tool = {
     const mixedEol = hasCrLf && /(^|[^\r])\n/.test(original);
     const eol = hasCrLf ? "\r\n" : "\n";
     const operations = editOperations(input);
+    if (operations.some(edit => str(edit, "new_string").includes(REDACTED)) && redactSecrets(original) !== original) {
+      return { content: "Blocked: masked values cannot replace credentials. Edit non-sensitive lines only.", isError: true };
+    }
     let updated = original;
     let total = 0;
     const snippets: string[] = [];
@@ -207,7 +205,7 @@ export const EditTool: Tool = {
       const firstIdx = updated.indexOf(matchOld);
       if (firstIdx === -1) {
         return {
-          content: "Error: " + label + "old_string not found in " + abs + ". " + nearestHint(updated, oldStr) +
+          content: "Error: " + label + "old_string not found in " + abs + ". " + nearestHint(redactSecrets(updated), oldStr) +
             " Match exactly (including indentation); use Read with offset/limit on that region.",
           isError: true,
         };
@@ -221,7 +219,7 @@ export const EditTool: Tool = {
       updated = updated.split(matchOld).join(replacement);
       total += count;
       const start = Math.max(0, lineNo - 3);
-      const nearby = updated.split("\n").slice(start, lineNo + 3);
+      const nearby = redactSecrets(updated).split("\n").slice(start, lineNo + 3);
       snippets.push(label + "around line " + lineNo + ":\n" +
         nearby.map((line, i) => String(start + i + 1).padStart(5) + "\t" + line).join("\n"));
     }
@@ -263,7 +261,9 @@ function nearestHint(original: string, oldStr: string): string {
   return "Closest line " + (best + 1) + ": " + JSON.stringify(lines[best]!.slice(0, 160)) + ".";
 }
 
-function walk(root: string, dir: string, out: string[], limit: number): void {
+// Only descend through actual directories. A glob pattern is a filter, never
+// a second filesystem root. An explicit file can still get its own approval.
+function walk(dir: string, out: string[], limit: number, ctx: ToolContext, tool: "Glob" | "Grep"): void {
   if (out.length >= limit) return;
   let entries;
   try {
@@ -273,13 +273,11 @@ function walk(root: string, dir: string, out: string[], limit: number): void {
   }
   for (const e of entries) {
     if (out.length >= limit) return;
-    if (e.name.startsWith(".") && e.name !== ".gitignore") {
-      if (IGNORED_DIRS.has(e.name)) continue;
-    }
+    if (e.isSymbolicLink() || IGNORED_DIRS.has(e.name)) continue;
     const abs = path.join(dir, e.name);
+    if (protectedRead(abs, abs) || restrictedSearchPath(ctx.readRules, tool, ctx.workspaceRoot, abs)) continue;
     if (e.isDirectory()) {
-      if (IGNORED_DIRS.has(e.name)) continue;
-      walk(root, abs, out, limit);
+      walk(abs, out, limit, ctx, tool);
     } else if (e.isFile()) {
       out.push(abs);
     }
@@ -288,7 +286,7 @@ function walk(root: string, dir: string, out: string[], limit: number): void {
 
 export const GlobTool: Tool = {
   name: "Glob",
-  description: 'Find files by glob pattern (e.g. "src/**/*.ts"). Returns paths sorted by path. Prefer this over shell ls/dir/Get-ChildItem for discovery.',
+  description: 'Find files by relative glob (e.g. "src/**/*.ts"). Directory searches skip restricted files and links.',
   inputSchema: {
     type: "object",
     properties: {
@@ -301,31 +299,21 @@ export const GlobTool: Tool = {
   isConcurrencySafe: () => true,
   // 读工具也要过路径守卫：没有 toolCheck 时 `Glob({path:"C:\\Windows"})` 能直接列举
   // 工作区外的目录 —— Read 会被 ask，Glob/Grep 却静默放行，等于沙箱有一条侧门。
-  toolCheck: (input, ctx) => pathCheck(input, ctx, "read"),
+  toolCheck: (input, ctx) => pathCheck({ path: str(input, "path") || ctx.cwd }, ctx, "read"),
   async call(input, ctx) {
     const pattern = str(input, "pattern");
     // 相对路径必须相对会话 cwd，而不是服务进程的 cwd（否则会扫错目录）。
     const rawBase = str(input, "path");
     const base = realResolve(rawBase ? (path.isAbsolute(rawBase) ? rawBase : path.resolve(ctx.cwd, rawBase)) : ctx.cwd);
-    let matches: string[] = [];
+    const all: string[] = [];
+    walk(base, all, 20000, ctx, "Glob");
+    let matches: string[];
     try {
-      const found = globSync(pattern, { cwd: base }) as string[];
-      matches = found.map((p) => path.resolve(base, p));
+      const relativePattern = pattern.replace(/^\.[\\/]/, "");
+      matches = all.filter(file => path.matchesGlob(path.relative(base, file), relativePattern)).sort();
     } catch {
-      matches = [];
+      return { content: "Invalid glob pattern.", isError: true };
     }
-    if (!matches.length) {
-      const all: string[] = [];
-      walk(ctx.workspaceRoot, ctx.workspaceRoot, all, 5000);
-      const re = new RegExp("^" + pattern.split("**").map((s) => s.replace(/[.+^$\(\)|\\]/g, "\\$&").replace(/\*/g, "[^/]*").replace(/\?/g, ".")).join(".*") + "$");
-      matches = all.filter((f) => re.test(path.relative(ctx.workspaceRoot, f).split(path.sep).join("/")));
-      // 兜底正则也没命中就返回空：把"全部文件"当成匹配结果，会让模型以为模式命中了，
-      // 接着基于一堆无关路径做决定（而且白烧几千 token）。
-      if (!matches.length) {
-        return { content: "No files matched pattern: " + pattern + " (searched " + all.length + " files)", metadata: { count: 0 } };
-      }
-    }
-    matches = [...new Set(matches)].sort();
     const shown = matches.slice(0, 200);
     const body = shown.map((m) => (isInside(ctx.workspaceRoot, m) ? path.relative(ctx.workspaceRoot, m).split(path.sep).join("/") : m)).join("\n");
     const extra = matches.length > shown.length ? "\n…(" + (matches.length - shown.length) + " more)" : "";
@@ -336,7 +324,8 @@ export const GlobTool: Tool = {
 export const GrepTool: Tool = {
   name: "Grep",
   description:
-    "Search file contents with a regular expression. Returns matching lines with file:line. " +
+    "Search masked file contents with a regular expression. Directory searches skip restricted files and links. " +
+    "For long lines, pass the line number as offset and the suggested column to Read. " +
     "Set max_results to 8 or fewer to include surrounding lines and inspect a target for editing in one call.",
   inputSchema: {
     type: "object",
@@ -352,7 +341,7 @@ export const GrepTool: Tool = {
   },
   isReadOnly: true,
   isConcurrencySafe: () => true,
-  toolCheck: (input, ctx) => pathCheck(input, ctx, "read"),
+  toolCheck: (input, ctx) => pathCheck({ path: str(input, "path") || ctx.workspaceRoot }, ctx, "read"),
   async call(input, ctx) {
     const source = str(input, "pattern");
     let re: RegExp;
@@ -364,7 +353,7 @@ export const GrepTool: Tool = {
     const rawBase = str(input, "path");
     const base = realResolve(rawBase ? (path.isAbsolute(rawBase) ? rawBase : path.resolve(ctx.cwd, rawBase)) : ctx.workspaceRoot);
     const include = str(input, "include");
-    const maxResults = num(input, "max_results", 100);
+    const maxResults = Math.min(1000, Math.max(1,Math.floor(num(input, "max_results", 100))));
     const defaultContext = maxResults > 0 && maxResults <= 8 ? 8 : 0;
     const context = Math.min(40, Math.max(0, Math.floor(num(input, "context", defaultContext))));
     const files: string[] = [];
@@ -376,7 +365,7 @@ export const GrepTool: Tool = {
       return { content: "Error: path not found: " + base, isError: true };
     }
     if (isFileTarget) files.push(base);
-    else walk(base, base, files, 20000);
+    else walk(base, files, 20000, ctx, "Grep");
     // include 的正则只取决于参数，不该对每个文件重新编译一遍（原来在循环里 new RegExp，
     // 两万个文件 = 两万次编译）。
     const includeRe = include
@@ -385,59 +374,47 @@ export const GrepTool: Tool = {
     const hits: string[] = [];
     const excerpts: string[] = [];
     const observations: { path: string; mtimeMs: number; size: number }[] = [];
+    const hitLimit = Math.min(35_000, (ctx.resultBudget ?? 50_000) - 512);
     let usedChars = 0;
-    let omitted = false;
+    let omitted = false, skipped = 0, hitChars = 0;
     for (const file of files) {
-      if (hits.length >= maxResults) break;
+      ctx.signal?.throwIfAborted();
+      if (hits.length >= maxResults || hitChars >= hitLimit) break;
       if (includeRe && !includeRe.test(path.basename(file))) continue;
-      let text: string;
-      let st;
       try {
-        st = await stat(file);
-        if (st.size > 2_000_000) continue;
-        text = await readFile(file, "utf8");
-      } catch {
-        continue;
-      }
-      const lines = text.split("\n");
-      const matches: number[] = [];
-      const rel = isInside(ctx.workspaceRoot, file) ? path.relative(ctx.workspaceRoot, file).split(path.sep).join("/") : file;
-      for (let i = 0; i < lines.length && hits.length < maxResults; i++) {
-        if (re.test(lines[i])) {
-          matches.push(i);
-          hits.push(rel + ":" + (i + 1) + ": " + lines[i].slice(0, 240));
+        const st = await stat(file);
+        if (!st.isFile()) continue;
+        const result = await searchText(file,st.size,re,maxResults-hits.length,context,ctx.signal);
+        if (!result.hits.length) continue;
+        const rel = isInside(ctx.workspaceRoot,file) ? path.relative(ctx.workspaceRoot,file).split(path.sep).join("/") : file;
+        for (const hit of result.hits) {
+          const row = rel + ":" + hit;
+          hits.push(row);
+          hitChars += row.length+1;
+          if (hitChars >= hitLimit) break;
         }
-      }
-      if (!context || !matches.length) continue;
-      let lastLine = -1;
-      const shown: string[] = [];
-      for (const match of matches) {
-        const start = Math.max(0, match - context, lastLine + 1);
-        const end = Math.min(lines.length - 1, match + context);
-        if (end < start) continue;
-        if (start > lastLine + 1 && shown.length) shown.push("...");
-        for (let i = start; i <= end; i++) {
-          const body = lines[i]!.replace(/\r$/, "");
-          shown.push((i + 1) + "\t" + (body.length > 400 ? body.slice(0, 400) + " [line shortened]" : body));
+        if (!context) continue;
+        const excerpt = rel + ":\n" + result.shown.join("\n");
+        if (usedChars + excerpt.length > 14_000) {
+          omitted = true;
+          continue;
         }
-        lastLine = end;
+        usedChars += excerpt.length+2;
+        excerpts.push(excerpt);
+        if (result.incomplete) omitted = true;
+        else observations.push({path:path.resolve(file),mtimeMs:st.mtimeMs,size:st.size});
+      } catch(e) {
+        if (ctx.signal?.aborted) throw e;
+        if (isFileTarget) return {content:"Error searching file: "+String(e),isError:true};
+        skipped++;
       }
-      const excerpt = rel + ":\n" + shown.join("\n");
-      if (usedChars + excerpt.length > 14_000) {
-        omitted = true;
-        continue;
-      }
-      usedChars += excerpt.length + 2;
-      excerpts.push(excerpt);
-      // Register the pre-read stamp only for files whose excerpt is included.
-      observations.push({ path: path.resolve(file), mtimeMs: st.mtimeMs, size: st.size });
     }
-    const content = hits.length ? hits.join("\n") : "No matches for /" + source + "/ under " + base;
+    const output = hits.length ? (excerpts.length ? excerpts.join("\n\n") : hits.join("\n")) :
+      "No matches for /" + source + "/ under " + base;
     return {
-      content: context && hits.length
-        ? [...excerpts, ...(omitted ? ["[Some match context omitted. Narrow path or max_results, or use Read.]"] : [])].join("\n\n")
-        : content,
-      metadata: { count: hits.length, observations },
+      content: output + (omitted || hitChars>=hitLimit ? "\n[Some results omitted. Narrow path or use Read.]" : "") +
+        (skipped ? "\n[Skipped "+skipped+" unreadable, binary or oversized-line files.]" : ""),
+      metadata: { count:hits.length, observations, skipped },
     };
   },
 };

@@ -9,13 +9,13 @@ import { ensureWinSandbox } from "../src/sandbox/win.ts";
 
 const windows = process.platform === "win32";
 
-test("sandbox: windows backend reports low-integrity + job object", { skip: !windows }, () => {
+test("sandbox: windows backend reports write-restricted + job object", { skip: !windows }, () => {
   const state = ensureWinSandbox();
   assert.equal(state.ok, true, state.note);
   assert.ok(state.helper && existsSync(state.helper), "launcher compiled");
 
   const backend = detectBackend();
-  assert.equal(backend.kind, "win-lowil");
+  assert.equal(backend.kind, "win-restricted");
   assert.match(backend.note, /integrity|Job Object/i);
 });
 
@@ -30,7 +30,7 @@ test("sandbox: writes escape the workspace are blocked by the kernel", { skip: !
   assert.equal(inside.exitCode, 0, inside.stderr);
   assert.ok(existsSync(path.join(ws, "inside.txt")));
 
-  // 2) 读取正常（低完整性不影响读）
+  // 2) 读取正常（写受限不影响读）
   const read = await runCommand("Get-Content seed.txt", { cwd: ws, policy });
   assert.equal(read.stdout.trim(), "seed");
 

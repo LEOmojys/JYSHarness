@@ -29,7 +29,9 @@ async function openSettings() {
   $("settingsMsg").textContent = "加载中…";
   $("settingsBody").innerHTML = "";
   try {
-    const res = await fetch("/api/config");
+    const id = state?.sessionId;
+    const res = await fetch("/api/config" + (id ? "?session=" + encodeURIComponent(id) : ""));
+    if (!res.ok) throw new Error("会话已变化，请重新打开设置。");
     appConfig = await res.json();
     renderSettings(appConfig);
     // 启用/禁用插件后立刻反映到侧栏（面板清单随 config 一起刷新）
@@ -69,23 +71,7 @@ function renderSettings(cfg) {
   modelSection.appendChild(field("服务商", providerSel));
 
   const modelInput = input("cfgModel", cfg.model.model);
-  const list = el("datalist");
-  list.id = "cfgModelList";
-  modelInput.setAttribute("list", "cfgModelList");
-  const listWrap = el("div", "form-inline");
-  listWrap.appendChild(modelInput);
-  listWrap.appendChild(list);
-  modelSection.appendChild(field("模型", listWrap));
-
   modelSection.appendChild(field("Base URL", input("cfgBaseUrl", cfg.model.baseUrl)));
-
-  const windowInput = input("cfgWindow", cfg.model.contextWindow, "number");
-  windowInput.placeholder = "自动按模型推断";
-  modelSection.appendChild(field("上下文窗口", windowInput));
-  const windowHint = el("div", "form-hint");
-  windowHint.textContent =
-    "单位 token。当前 " + cfg.model.contextWindow + "，超过 75% 自动压缩到 40%；改动后立即重算压缩阈值。";
-  modelSection.appendChild(windowHint);
 
   const keyInput = input("cfgApiKey", "", "password");
   keyInput.placeholder = cfg.key.present
@@ -104,6 +90,26 @@ function renderSettings(cfg) {
   }
   modelSection.appendChild(keyHint);
 
+  const catalogArea = el("div");
+  modelSection.appendChild(catalogArea);
+  const windowInput = input("cfgWindow", cfg.model.windowOverride || "", "number", "自动按模型推断");
+  windowInput.min = "0";
+  windowInput.step = "1";
+  windowInput.addEventListener("input", () => { windowInput.dataset.edited = "true"; });
+  modelSection.appendChild(field("上下文窗口", windowInput));
+  const windowHint = el("div", "form-hint");
+  const updateWindow = () => {
+    const same = providerSel.value === cfg.model.provider && modelInput.value.trim() === cfg.model.model;
+    windowInput.value = same && cfg.model.windowOverride ? String(cfg.model.windowOverride) : "";
+    delete windowInput.dataset.edited;
+    windowHint.textContent = (same
+      ? "当前窗口 " + cfg.model.contextWindow.toLocaleString("zh-CN") + " Token，超过 " +
+        cfg.model.trigger.toLocaleString("zh-CN") + " Token 自动尝试压缩。"
+      : "保存后按新模型的窗口自动调整压缩时机。") +
+      "清空后保存可恢复自动设置。";
+  };
+  modelSection.appendChild(windowHint);
+
   const scopeSel = el("select");
   scopeSel.id = "cfgScope";
   const scopeUser = el("option", "", "本机（推荐，不进版本库）");
@@ -112,35 +118,40 @@ function renderSettings(cfg) {
   scopeWs.value = "workspace";
   scopeSel.appendChild(scopeUser);
   scopeSel.appendChild(scopeWs);
-  modelSection.appendChild(field("保存位置", scopeSel));
+  const scopeField = field("保存位置", scopeSel);
+  modelSection.appendChild(scopeField);
   body.appendChild(modelSection);
 
   // ---- 行为 ----
   const behavior = el("div", "settings-section");
   behavior.appendChild(el("h4", "", "权限与行为"));
 
-  const modeSel = el("select");
-  modeSel.id = "cfgMode";
-  for (const [v, l] of [["default", "默认（敏感操作询问）"], ["acceptEdits", "自动接受编辑"], ["plan", "计划（只读）"], ["auto", "自动（只读命令免询问）"], ["dontAsk", "不询问（自动拒绝）"], ["bypassPermissions", "完全放行（危险）"]]) {
-    const o = el("option", "", l);
-    o.value = v;
-    modeSel.appendChild(o);
+  const policy = visiblePolicy(cfg.behavior.permissionMode, cfg.behavior.approvalPolicy, cfg.behavior.autoApproveEdits);
+  function policyField(id, label, originalId, selected) {
+    const control = $(originalId).cloneNode(true);
+    control.id = id;
+    control.disabled = false;
+    control.removeAttribute("title");
+    control.value = selected;
+    behavior.appendChild(field(label, control));
+    return control;
   }
-  modeSel.value = cfg.behavior.permissionMode;
-  behavior.appendChild(field("权限模式", modeSel));
-
-  const sbSel = el("select");
-  sbSel.id = "cfgSandbox";
-  for (const [v, l] of [["read-only", "只读"], ["workspace-write", "工作区可写"], ["danger-full-access", "完全放行"]]) {
-    const o = el("option", "", l);
-    o.value = v;
-    sbSel.appendChild(o);
+  const modeSel = policyField("cfgMode", "权限模式", "modeSelect", policy.mode);
+  const editSel = policyField("cfgEdits", "普通文件编辑", "editsSelect", policy.autoApproveEdits ? "auto" : "ask");
+  policyField("cfgApproval", "需要确认时", "approvalSelect", policy.approvalPolicy);
+  const sbSel = policyField("cfgSandbox", "文件沙箱", "sandboxSelect", cfg.behavior.sandboxMode);
+  const policyHint = el("p", "muted small");
+  function refreshPolicy() {
+    editSel.disabled = modeSel.value === "plan" || modeSel.value === "bypassPermissions" || sbSel.value === "read-only";
+    policyHint.textContent = modeDescription(modeSel.value, sbSel.value) + " 修改权限或沙箱会清除临时授权。";
   }
-  sbSel.value = cfg.behavior.sandboxMode;
-  behavior.appendChild(field("文件沙箱", sbSel));
+  modeSel.addEventListener("change", refreshPolicy);
+  sbSel.addEventListener("change", refreshPolicy);
+  refreshPolicy();
+  behavior.appendChild(policyHint);
 
   behavior.appendChild(field("最大轮次", input("cfgMaxTurns", cfg.behavior.maxTurns, "number")));
-  behavior.appendChild(field("单次输出上限", input("cfgMaxTokens", cfg.behavior.maxTokens, "number")));
+  modelSection.insertBefore(field("单次输出上限", input("cfgMaxTokens", cfg.behavior.maxTokens, "number")), scopeField);
   behavior.appendChild(field("temperature", input("cfgTemp", cfg.behavior.temperature, "number")));
 
   // 推理强度：只对支持 reasoning_effort 的推理模型有意义（DeepSeek 等），留空用端点默认。
@@ -148,16 +159,21 @@ function renderSettings(cfg) {
   effortSel.id = "cfgEffort";
   for (const [v, l] of [
     ["", "默认（端点决定）"],
-    ["low", "low｜最快最省"],
+    ["none", "none｜关闭"],
+    ["minimal", "minimal｜最低"],
+    ["low", "low｜低"],
+    ["medium", "medium｜中"],
     ["high", "high"],
-    ["max", "max｜最慢最贵，但长任务更少试错"],
+    ["xhigh", "xhigh"],
+    ["ultra", "ultra"],
+    ["max", "max｜最高"],
   ]) {
     const o = el("option", "", l);
     o.value = v;
     effortSel.appendChild(o);
   }
   effortSel.value = cfg.behavior.reasoningEffort || "";
-  behavior.appendChild(field("推理强度", effortSel));
+  modelSection.insertBefore(field("推理强度", effortSel), scopeField);
   const fbInput = input("cfgFallback", cfg.behavior.fallbackModel || "", "text");
   fbInput.placeholder = "主模型不可用时切换到（留空=不启用）";
   behavior.appendChild(field("备用模型", fbInput));
@@ -219,23 +235,12 @@ function renderSettings(cfg) {
 
   void refreshPluginList();
 
-  const refreshModels = (providerChanged) => {
-    const provider = providerSel.value;
-    list.innerHTML = "";
-    for (const m of MODEL_PRESETS[provider] || []) {
-      const opt = el("option");
-      opt.value = m;
-      list.appendChild(opt);
-    }
-    const defaults = cfg.defaults[provider] || {};
-    if (!modelInput.value.trim() && defaults.model) modelInput.value = defaults.model;
-    if (providerChanged) $("cfgBaseUrl").value = defaults.baseUrl || "";
+  mountModelCatalog(cfg, catalogArea, providerSel, modelInput, keyInput, updateWindow);
+  const refreshKeyHint = () => {
+    keyHint.textContent = "密钥按服务商保存。切换地址后，请使用该地址对应的密钥。";
   };
-  providerSel.addEventListener("change", () => {
-    modelInput.value = "";
-    refreshModels(true);
-  });
-  refreshModels(false);
+  providerSel.addEventListener("change", refreshKeyHint);
+  $("cfgBaseUrl").addEventListener("input", refreshKeyHint);
 }
 
 function mcpRow(server) {
@@ -267,18 +272,21 @@ function collectSettings() {
     env: row.originalServer.env || {},
   }));
   const payload = {
+    session: appConfig.session,
     scope: $("cfgScope").value,
     provider: $("cfgProvider").value,
     model: $("cfgModel").value.trim(),
     baseUrl: $("cfgBaseUrl").value.trim(),
     permissionMode: $("cfgMode").value,
+    approvalPolicy: $("cfgApproval").value,
+    autoApproveEdits: $("cfgEdits").value === "auto",
     sandboxMode: $("cfgSandbox").value,
     maxTurns: Number($("cfgMaxTurns").value),
     maxTokens: Number($("cfgMaxTokens").value),
     temperature: Number($("cfgTemp").value),
     reasoningEffort: $("cfgEffort") ? $("cfgEffort").value : "",
     fallbackModel: ($("cfgFallback") && $("cfgFallback").value.trim()) || "",
-    contextWindow: Number($("cfgWindow").value) || 0,
+    ...($("cfgWindow").dataset.edited ? { contextWindow: Number($("cfgWindow").value) } : {}),
     enableSubagent: $("cfgSubagent").checked,
     mcpServers: rows.filter((r) => r.name && r.command),
   };

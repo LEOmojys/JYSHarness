@@ -7,10 +7,10 @@ import { createInterface } from "node:readline";
 import { findPluginCommand } from "../plugins/commands.ts";
 import { pathToFileURL } from "node:url";
 import { paint, Logger } from "../util/log.ts";
-import { describeSandbox, describeSandboxBackend } from "../sandbox/paths.ts";
+import { isSandboxMode, describeSandbox, describeSandboxBackend } from "../sandbox/paths.ts";
 import type { HarnessEvent } from "../core/query.ts";
 import type { Session } from "../core/session.ts";
-import { describeDecision, type PermissionDecision } from "../permissions/engine.ts";
+import { ordinaryPrompt, describeDecision, isPermissionMode, isApprovalPolicy, type PermissionDecision } from "../permissions/engine.ts";
 import { formatRule } from "../permissions/rules.ts";
 import { describeHooks } from "../hooks/hooks.ts";
 import { parseArgs, createRuntime, HELP, readGlobalOption } from "./bootstrap.ts";
@@ -171,20 +171,20 @@ async function main(): Promise<void> {
     input: Record<string, unknown>;
     decision: PermissionDecision;
   }) => {
-    if (args.yes) return "allow" as const;
+    if (args.yes && ordinaryPrompt(request.decision)) return "allow" as const;
     if (!process.stdin.isTTY) return "deny" as const;
-    const preview = JSON.stringify(request.input).slice(0, 300);
+    const preview = JSON.stringify(request.input);
     console.log("");
     console.log(paint.yellow("  permission required: ") + paint.bold(request.toolName));
     console.log(paint.dim("  " + preview));
     // 统一的决策文本（ALLOW/DENY/ASK + reason），并在子 Agent 发起时标出来
     const from = (request as { origin?: string }).origin === "subagent" ? paint.yellow(" · 子 Agent 发起") : "";
     console.log(paint.dim("  " + describeDecision(request.decision)) + from);
-    if (request.decision.suggestedRule) {
-      console.log(paint.dim("  tip: add rule \"" + request.decision.suggestedRule + "\" to always allow this"));
-    }
-    const answer = (await prompter.ask("  allow? [y]es / [n]o / [a]lways > ")).trim().toLowerCase();
-    if (answer === "a" || answer === "always") return "always" as const;
+    const remember = request.decision.canRemember;
+    const prompt = remember ? "  [y] once / [t] same input this task / [a] same input this session / [n] deny > " : "  [y] once / [n] deny > ";
+    const answer = (await prompter.ask(prompt)).trim().toLowerCase();
+    if (remember && (answer === "t" || answer === "task")) return "task" as const;
+    if (remember && (answer === "a" || answer === "always")) return "always" as const;
     if (answer === "y" || answer === "yes") return "allow" as const;
     return "deny" as const;
   };
@@ -195,19 +195,6 @@ async function main(): Promise<void> {
       args,
       logger,
       approve,
-      onAlwaysAllow: (toolName: string, input: Record<string, unknown>) => {
-        const content =
-          typeof input.command === "string" ? input.command
-          : typeof input.file_path === "string" ? input.file_path
-          : "*";
-        const rule = toolName + "(" + content + ")";
-        console.log(paint.dim("  added session rule: " + rule + " (not persisted; put it in .jysharness/settings.json)"));
-        runtime.loaded.rules.allow.push({
-          source: "session",
-          ruleBehavior: "allow",
-          ruleValue: { toolName, ruleContent: content },
-        });
-      },
     });
   } catch (err) {
     console.error(paint.red(err instanceof Error ? err.message : String(err)));
@@ -277,27 +264,28 @@ async function main(): Promise<void> {
     }
   };
 
-  if (args.prompt) {
-    await runPrompt(args.prompt);
-    prompter.close();
-    return;
-  }
-
-  banner();
-
-  while (true) {
-    const line = await prompter.nextLine(paint.cyan("\n> "));
-    if (line === null) break;
-    const t = line.trim();
-    if (!t) continue;
-    if (t.startsWith("/")) {
-      const done = await handleSlash(t, session, prompter, resolved, interactive, runtime.plugins.runtimes);
-      if (done) break;
-      continue;
+  try {
+    if (args.prompt) {
+      await runPrompt(args.prompt);
+      return;
     }
-    await runPrompt(t);
+    banner();
+    while (true) {
+      const line = await prompter.nextLine(paint.cyan("\n> "));
+      if (line === null) break;
+      const t = line.trim();
+      if (!t) continue;
+      if (t.startsWith("/")) {
+        const done = await handleSlash(t, session, prompter, resolved, interactive, runtime.plugins.runtimes);
+        if (done) break;
+        continue;
+      }
+      await runPrompt(t);
+    }
+  } finally {
+    prompter.close();
+    await session.jobs.killAll();
   }
-  prompter.close();
 
   function banner(): void {
     console.log("");
@@ -314,9 +302,9 @@ async function main(): Promise<void> {
 export async function handleSlash(
   text: string,
   session: Session,
-  prompter: Prompter,
+  _prompter: Prompter,
   resolved: { provider: { id: string }; model: string; note: string },
-  interactive: boolean,
+  _interactive: boolean,
   runtimes?: readonly import("../plugins/types.ts").PluginRuntime[],
 ): Promise<boolean> {
   const [cmd, ...rest] = text.slice(1).split(/\s+/);
@@ -333,21 +321,44 @@ export async function handleSlash(
       console.log(paint.dim("  model    : " + resolved.model));
       console.log(paint.dim("  session  : " + session.sessionId));
       console.log(paint.dim("  mode     : " + session.mode + " | sandbox: " + session.sandboxMode));
+      console.log(paint.dim("  approval : " + (session.mode === "dontAsk" ? "never" : session.approvalPolicy) +
+        " | autoApproveEdits: " + session.autoApproveEdits + " | session grants: " + session.approvals.size));
       console.log(paint.dim("  messages : " + session.messages.length + " | context ~" + session.contextTokens() + " tokens"));
       console.log(paint.dim("  tools    : " + session.tools.map((t) => t.name).join(", ")));
+      return false;
+    case "audit":
+      for (const item of session.approvals.history) console.log(new Date(item.at).toISOString(), item.origin, item.tool, item.behavior, item.reason);
+      console.log("Session grants:", session.approvals.size);
+      return false;
+    case "revoke":
+      session.approvals.revoke();
+      console.log("Temporary grants cleared.");
+      return false;
+    case "approval":
+      if (arg && isApprovalPolicy(arg)) session.applyBehavior({ approvalPolicy: arg });
+      else if (arg) console.log("Expected ask or never.");
+      console.log("approval:", session.mode === "dontAsk" ? "never (legacy dontAsk)" : session.approvalPolicy);
+      return false;
+    case "edits":
+      if (arg === "ask" || arg === "auto") session.applyBehavior({ autoApproveEdits: arg === "auto" });
+      else if (arg) console.log("Expected ask or auto.");
+      console.log("ordinary edits:", session.mode === "plan" || session.sandboxMode === "read-only" ? "blocked"
+        : session.autoApproveEdits || session.mode === "acceptEdits" || session.mode === "bypassPermissions" ? "auto" : "ask");
       return false;
     case "mode":
       if (!arg) {
         console.log("  mode = " + session.mode + " (options: default, acceptEdits, plan, bypassPermissions, dontAsk, auto)");
       } else {
-        session.setMode(arg as never);
+        if (!isPermissionMode(arg)) { console.log("Unknown permission mode."); return false; }
+        session.setMode(arg);
         console.log(paint.dim("  mode -> " + session.mode));
       }
       return false;
     case "sandbox":
       if (!arg) console.log("  sandbox = " + session.sandboxMode + " (options: read-only, workspace-write, danger-full-access)");
       else {
-        session.setSandbox(arg as never);
+        if (!isSandboxMode(arg)) { console.log("Unknown sandbox mode."); return false; }
+        session.setSandbox(arg);
         console.log(paint.dim("  sandbox -> " + session.sandboxMode));
       }
       return false;
@@ -356,16 +367,20 @@ export async function handleSlash(
       // 这里原来写的是 line（不存在的变量）——REPL 里一敲 /compact 就 ReferenceError。
       const focus = text.slice(text.indexOf("compact") + "compact".length).trim();
       const r = await session.compactNow(focus || undefined);
-      if (!r.applied.length) {
-        console.log(paint.dim("  nothing to compact: context is already small (" + r.before + " tokens)"));
+      if (r.warning) {
+        console.log(r.warning);
+      } else if (!r.applied.length) {
+        console.log(paint.dim("  context unchanged (~" + r.before + " tokens)"));
       } else {
         console.log(paint.dim("  compacted " + r.applied.join("+") + ": " + r.before + " -> " + r.after + " tokens"));
       }
       return false;
     }
     case "context":
+      console.log(paint.dim("  window       : " + session.contextWindow + " (" + (session.windowOverride ? "manual" : "auto") + ")"));
+      console.log(paint.dim("  auto compact : trigger " + session.compaction.softLimit + " | target " + session.compaction.targetTokens));
       console.log(paint.dim("  system prompt: " + session.systemPromptText.length + " chars"));
-      console.log(paint.dim("  transcript   : ~" + session.contextTokens() + " tokens across " + session.messages.length + " messages"));
+      console.log(paint.dim("  context      : ~" + session.contextTokens() + " tokens including tools, system and " + session.messages.length + " messages"));
       return false;
     case "cost":
       console.log(paint.dim("  turns: " + session.stats.turns + " | tools: " + session.stats.toolCalls));

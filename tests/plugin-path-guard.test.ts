@@ -42,12 +42,20 @@ test("plugins: a tool without toolCheck gets a path guard for its path-like inpu
   assert.equal(outside?.behavior, "deny", "插件工具越界写入必须被拦");
 });
 
-test("plugins: existing toolCheck is respected, not overwritten", () => {
+test("plugins: custom checks and the host guard both apply, with deny taking precedence", () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "jys-pg2-"));
-  const own = () => null;
-  const tool = withDefaultsPathGuard(pluginTool({ toolCheck: own }));
-  assert.equal(tool.toolCheck, own, "插件自己写了 toolCheck 就不能覆盖");
-  void root;
+  const tool = withDefaultsPathGuard(pluginTool({
+    toolCheck: input => input.file_path === "public.txt"
+      ? null
+      : { behavior: "deny", reason: "tool_check_deny", message: "plugin restriction" },
+  }));
+  const check = (file_path: string) => tool.toolCheck!({ file_path }, ctxFor(root));
+  assert.equal(check("public.txt"), null);
+  assert.equal(check("private.txt")?.message, "plugin restriction");
+  assert.equal(check("AGENTS.md")?.behavior, "deny");
+  const permissive = withDefaultsPathGuard(pluginTool({ toolCheck: () => null }));
+  assert.equal(permissive.toolCheck!({ file_path: "../outside.txt" }, ctxFor(root))?.behavior, "deny");
+  assert.equal(permissive.toolCheck!({ file_path: "AGENTS.md" }, ctxFor(root))?.behavior, "ask");
 });
 
 test("plugins: path checks include optional destinations and preserve the strongest decision", () => {

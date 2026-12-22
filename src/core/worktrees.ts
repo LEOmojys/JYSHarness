@@ -7,7 +7,9 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, lstatSync, readlinkSync, unlinkSync, symlinkSync } from "node:fs";
 import path from "node:path";
-import { canonicalPath, SHARED_DEPS } from "./worktreeOps.ts";
+import { canonicalPath, SHARED_DEPS, withRepoLock } from "./worktreeOps.ts";
+import { branchRequirements, setBranchRequirements, validatedRequirements } from "./worktreeRequirements.ts";
+import { mergeRevision } from "./worktreeMerge.ts";
 
 export interface WorktreeInfo {
   path: string;
@@ -29,7 +31,7 @@ interface GitResult {
 
 function git(cwd: string, args: string[]): Promise<GitResult> {
   return new Promise((resolve) => {
-    const child = spawn("git", args, { cwd, windowsHide: true });
+    const child = spawn("git", args, { cwd, windowsHide: true, timeout: 180_000 });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d: Buffer) => (stdout += d.toString("utf8")));
@@ -63,7 +65,7 @@ export async function mainRepositoryRoot(dir: string): Promise<string | null> {
 export async function listWorktrees(repoRoot: string): Promise<WorktreeInfo[]> {
   // 老版本建的仓库只排除了 .harness/worktrees/，列一次就顺手补齐（每个仓库只做一次）。
   await ensureExcludedOnce(repoRoot);
-  const res = await git(repoRoot, ["worktree", "list", "--porcelain"]);
+  const res = await git(repoRoot, ["worktree", "list", "--porcelain", "-z"]);
   if (res.code !== 0) return [];
   const out: WorktreeInfo[] = [];
   let current: Partial<WorktreeInfo> | null = null;
@@ -77,8 +79,7 @@ export async function listWorktrees(repoRoot: string): Promise<WorktreeInfo[]> {
     });
     current = null;
   };
-  for (const raw of res.stdout.split("\n")) {
-    const line = raw.trim();
+  for (const line of res.stdout.split("\0")) {
     if (!line) {
       flush();
       continue;
@@ -92,18 +93,20 @@ export async function listWorktrees(repoRoot: string): Promise<WorktreeInfo[]> {
     else if (current && key === "branch") current.branch = value.replace(/^refs\/heads\//, "");
   }
   flush();
-  // 并行统计每个工作树的未提交改动，删除前能一眼看到风险。
-  await Promise.all(
-    out.map(async (w) => {
+  // 限制同时启动的 git status 数量，大仓库有几十棵工作树时也不会瞬间占满进程。
+  let next = 0;
+  async function collectStatus() {
+    while (next < out.length) {
+      const w = out[next++];
       if (!existsSync(w.path)) {
         w.dirty = 0;
-        return;
+        continue;
       }
-      const st = await git(w.path, ["status", "--porcelain"]);
-      const lines = st.stdout.split("\n").filter((l) => l.trim());
-      w.dirty = lines.length;
-    }),
-  );
+      const st = await git(w.path, ["--no-optional-locks", "status", "--porcelain"]);
+      if (st.code === 0) w.dirty = st.stdout.split("\n").filter((l) => l.trim()).length;
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, out.length) }, collectStatus));
   return out;
 }
 
@@ -151,11 +154,34 @@ export async function ensureExcludedOnce(repoRoot: string): Promise<void> {
   await ensureExcluded(repoRoot);
 }
 
-export async function createWorktree(
+type CreatedWorktree = { ok: true; path: string; branch: string; copied: string[] } | { ok: false; error: string };
+
+export async function createWorktree(repoRoot: string, name: string, base?: string, requirements: string[] = []): Promise<CreatedWorktree> {
+  const locked = await withRepoLock(repoRoot, async (): Promise<CreatedWorktree> => {
+    let created: CreatedWorktree | undefined;
+    try {
+      let items = validatedRequirements(requirements);
+      if (items.length && !validateWorktreeName(name)) {
+        const branch = "jys/" + name.trim();
+        const head = mergeRevision(repoRoot, "refs/heads/" + branch);
+        if (head) items = validatedRequirements([...branchRequirements(repoRoot, branch, head), ...items]);
+      }
+      created = await createLocked(repoRoot, name, base);
+      if (created.ok && items.length) setBranchRequirements(repoRoot, created.branch, items);
+      return created;
+    } catch (err) {
+      const prefix = created?.ok ? "已创建 " + created.path + "，但需求未保存。请用 worktree requirements 补录。" : "";
+      return { ok: false, error: prefix + (err instanceof Error ? err.message : String(err)) };
+    }
+  });
+  return locked.ok ? locked.value : locked;
+}
+
+async function createLocked(
   repoRoot: string,
   name: string,
   base?: string,
-): Promise<{ ok: true; path: string; branch: string; copied: string[] } | { ok: false; error: string }> {
+): Promise<CreatedWorktree> {
   const problem = validateWorktreeName(name);
   if (problem) return { ok: false, error: problem };
   const branch = "jys/" + name.trim();
@@ -217,6 +243,11 @@ export async function removeWorktree(
   worktreePath: string,
   force = false,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
+  const locked = await withRepoLock(repoRoot, () => removeLocked(repoRoot, worktreePath, force));
+  return locked.ok ? locked.value : locked;
+}
+
+async function removeLocked(repoRoot: string, worktreePath: string, force: boolean): Promise<{ ok: true } | { ok: false; error: string }> {
   const abs = path.resolve(worktreePath);
   const root = path.resolve(repoRoot);
   const checkout = canonicalPath(abs);

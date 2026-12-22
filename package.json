@@ -13,7 +13,7 @@
   "scripts": {
     "start": "node src/cli/main.ts",
     "demo": "node src/cli/main.ts --provider mock --script examples/mock-scenario.json --workspace examples/demo-workspace -y -p \"summarise this workspace\"",
-    "test": "node --test \"tests/*.test.ts\"",
+    "test": "node scripts/run-tests.ts",
     "serve": "node src/cli/main.ts serve",
     "e2e": "node scripts/e2e-acceptance.ts",
     "real": "node scripts/real-scenario.ts",
@@ -29,6 +29,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.5",
+    "quickjs-emscripten": "^0.31.0",
     "typescript": "^5.9.3"
   }
 }

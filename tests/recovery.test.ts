@@ -78,6 +78,22 @@ async function drain(p: Parameters<typeof queryLoop>[0]) {
   return { events, terminal };
 }
 
+test("compaction: a million-token window uses the full window to decide when to summarize", async () => {
+  // Same session shape, one case above the former 192k trigger and one above 90%.
+  for (const [size, expectSummary] of [[10_000, false], [37_000, true]] as const) {
+    const provider = fakeProvider([{ text: "keep the release tag" }, { text: "done" }]);
+    const messages = Array.from({ length: 25 }, (_, i) => ({
+      role: i % 2 ? "assistant" : "user",
+      content: [{ type: "text", text: "记录".repeat(size / 2) + (i === 24 ? "latest-task" : "") }],
+    }));
+    const { events, terminal } = await drain(params({ provider, messages, contextWindow: 1_024_000 }));
+    assert.equal(terminal, "completed");
+    assert.equal(events.some(e => e.type === "compaction" && e.applied.some(a => a.startsWith("summarize"))), expectSummary);
+    assert.equal(provider.requests.length, expectSummary ? 2 : 1);
+    assert.match(JSON.stringify(provider.requests.at(-1)), /latest-task/);
+  }
+});
+
 test("recovery: exhausted max_tokens ends as max_output_tokens, not success", async () => {
   const provider = fakeProvider([{ text: "part", stopReason: "max_tokens" }]);
   const { events, terminal } = await drain(params({ provider }));
@@ -185,6 +201,87 @@ test("recovery: 413 gets exactly one reactive compaction attempt", async () => {
     (provider.requests[0] as { messages: unknown[] }).messages);
 });
 
+test("recovery: 413 summarises the original prefix before dropping any old turns", async () => {
+  const provider = fakeProvider([{ throw: "prompt_too_long" }, { text: "keep release tag" }, { text: "done" }]);
+  const messages = Array.from({ length: 22 }, (_, i) => ({
+    role: i % 2 ? "assistant" : "user", content: [{ type: "text", text: i === 3 ? "release-tag-R17" : "step " + i + "x".repeat(600) }],
+  }));
+  const { terminal } = await drain(params({ provider, messages,
+    compaction: { softLimit: 6000, targetTokens: 3200, keepRecentMessages: 8, microcompactAge: 4 } }));
+  assert.equal(terminal, "completed");
+  assert.equal(provider.requests.length, 3);
+  assert.match(JSON.stringify(provider.requests[1]), /release-tag-R17/);
+  assert.match(JSON.stringify(provider.requests[2]), /keep release tag/);
+});
+
+test("recovery: a single oversized Read result can shrink on 413 without changing stored output", async () => {
+  const provider = fakeProvider([{ throw: "prompt_too_long" }, { text: "ok" }]);
+  const output = "start " + "x".repeat(28_000) + " final evidence";
+  const messages = [
+    { role: "user", content: [{ type: "text", text: "review config" }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "one", name: "Read", input: { file_path: "a" } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "one", content: output }] },
+  ];
+  const { terminal, events } = await drain(params({ provider, messages }));
+  assert.equal(terminal, "completed");
+  const event = events.find(e => e.type === "compaction");
+  assert.ok(event?.viewOnly && event.tokensAfter < event.tokensBefore);
+  const second = JSON.stringify(provider.requests[1]);
+  assert.ok(second.length < output.length / 2);
+  assert.match(second, /start .*final evidence/);
+  assert.deepEqual(messages[2].content[0], { type: "tool_result", tool_use_id: "one", content: output });
+});
+
+test("compaction: a handoff can still see the failure at the end of a microcompacted log", async () => {
+  const provider = fakeProvider([{ text: "Investigate fee rounding." }, { text: "ok" }]);
+  const messages = [
+    { role: "user", content: [{ type: "text", text: "fix fee" }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "fee", name: "Bash", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "fee", content: "x".repeat(4500) + "FAIL fee-rounding" }] },
+    ...Array.from({ length: 12 }, (_, i) => ({
+      role: i % 2 ? "user" : "assistant", content: [{ type: "text", text: "context ".repeat(100) }],
+    })),
+  ];
+  const { events, terminal } = await drain(params({ provider, messages,
+    compaction: { softLimit: 2000, targetTokens: 900, keepRecentMessages: 6, microcompactAge: 4 } }));
+  assert.equal(terminal, "completed");
+  assert.equal(events.filter(e => e.type === "compaction").length, 2);
+  assert.match(JSON.stringify(provider.requests[0]), /FAIL fee-rounding/);
+  assert.match(JSON.stringify(provider.requests[1]), /Investigate fee rounding/);
+});
+
+test("compaction: revoked approvals during token counting prevent a summary request", async () => {
+  let current = true;
+  const provider = Object.assign(fakeProvider([{ text: "unused" }]), {
+    async countTokens() { current = false; return 8000; },
+  });
+  const messages = Array.from({length: 12}, (_, i) => ({
+    role: i % 2 ? "assistant" : "user", content: [{ type: "text", text: "task " + i + "x".repeat(600) }],
+  }));
+  const { terminal } = await drain(params({ provider, messages, approvals: { current: () => current },
+    compaction: { softLimit: 2000, targetTokens: 900, keepRecentMessages: 6, microcompactAge: 4 } }));
+  assert.equal(terminal, "aborted");
+  assert.equal(provider.requests.length, 0);
+});
+
+test("compaction: an interrupted summary cannot drop messages or start another request", async () => {
+  const controller = new AbortController();
+  const messages = Array.from({length: 22}, (_, i) => ({
+    role: i % 2 ? "assistant" : "user", content: [{ type: "text", text: "task " + i + "x".repeat(600) }],
+  }));
+  let calls = 0;
+  const provider = { model:"test", id:"test", async *stream() {
+    calls++;
+    controller.abort();
+    yield { type:"done", message:{ role:"assistant", stopReason:"end_turn", content:[{type:"text", text:"cancelled"}] } };
+  } };
+  const { terminal, events } = await drain(params({ provider, messages, signal: controller.signal,
+    compaction: { softLimit: 2000, targetTokens: 900, keepRecentMessages: 6, microcompactAge: 4 } }));
+  assert.equal(terminal, "aborted");
+  assert.equal(calls, 1);
+  assert.ok(!events.some(e=>e.type === "compaction"));
+});
+
 test("recovery: a network blip is retried instead of ending the turn", async () => {
   let calls = 0;
   const provider = {
@@ -246,6 +343,38 @@ test("retry-after: parsing tolerates seconds, HTTP dates, junk and absurd values
   assert.equal(parseRetryAfter(date, now), 5000);
   // 过去的时间不能变成负数
   assert.equal(parseRetryAfter(new Date(now - 5000).toUTCString(), now), 0);
+});
+
+test("budget: exact input leaves only the remaining room for output, including recovery", async () => {
+  const provider = Object.assign(fakeProvider([{ text: "part", stopReason: "max_tokens" }, { text: "done" }]), {
+    async countTokens() { return 3_400; },
+  });
+  const { terminal } = await drain(params({ provider, contextWindow: 4000, maxTokens: 384_000,
+    systemPrompt: "x".repeat(7100) }));
+  assert.equal(terminal, "completed");
+  assert.deepEqual(provider.requests.map(r => (r as {maxTokens: number}).maxTokens), [472, 472]);
+});
+
+test("budget: a confirmed full window cannot be retried with an invented output allowance", async () => {
+  const provider = Object.assign(fakeProvider([{ text: "unexpected" }]), {
+    async countTokens() { return 4096; },
+  });
+  const { terminal } = await drain(params({ provider, contextWindow: 4000,
+    systemPrompt: "x".repeat(7100), ephemeralContext: "runtime" }));
+  assert.equal(terminal, "prompt_too_long");
+  assert.equal(provider.requests.length, 0);
+});
+
+test("budget: fallback recomputes model capacity and output limit in the same turn", async () => {
+  const primary = fakeProvider([{ throw: "auth" }]);
+  const secondary = Object.assign(fakeProvider([{ text: "ok" }]), {
+    modelLimits: () => ({ contextWindow: 8_000, maxOutputTokens: 500 }),
+  });
+  const { terminal, events } = await drain(params({ provider: primary, maxTokens: 384_000, maxTurns: 1,
+    contextWindow: 1_024_000, fallback: { provider: secondary, model: "small" } }));
+  assert.equal(terminal, "completed");
+  assert.equal(events.filter(e => e.type === "turn_start").length, 1);
+  assert.equal((secondary.requests[0] as {maxTokens: number}).maxTokens, 500);
 });
 
 test("fallback: the secondary model takes over when the primary rejects auth", async () => {

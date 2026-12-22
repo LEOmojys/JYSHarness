@@ -14,7 +14,6 @@
  *   wall/success       每个成功任务平均耗时（毫秒）
  */
 import { mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { Session } from "../core/session.ts";
 import { emptyRuleSet } from "../permissions/rules.ts";

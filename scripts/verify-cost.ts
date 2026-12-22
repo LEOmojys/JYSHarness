@@ -3,9 +3,7 @@ import { Session } from "../src/core/session.ts";
 import { MockProvider } from "../src/providers/mock.ts";
 import { emptyRuleSet } from "../src/permissions/rules.ts";
 import { Logger } from "../src/util/log.ts";
-import { mkdtempSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import { testWorkspace } from "./testWorkspace.ts";
 
 const NL = String.fromCharCode(10);
 const results: { name: string; ok: boolean; detail?: string }[] = [];
@@ -15,7 +13,7 @@ const check = (name: string, ok: boolean, detail = "") => {
 };
 const close = (a: number, b: number, eps = 0.001) => Math.abs(a - b) <= eps;
 
-const ws = mkdtempSync(path.join(os.tmpdir(), "jys-cost-"));
+const ws = testWorkspace("cost");
 const session = new Session({
   workspaceRoot: ws,
   settings: { permissionMode: "bypassPermissions", sandboxMode: "workspace-write", maxTurns: 2, maxTokens: 64 },

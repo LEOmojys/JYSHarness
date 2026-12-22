@@ -18,18 +18,74 @@ export function estimateTokens(text: string): number {
   return Math.ceil(cjk * 1.0 + rest / 3.6) + 4;
 }
 
+/**
+ * DeepSeek Flash only. Estimate short local spans so a JSON attachment does
+ * not reclassify the whole conversation. Coefficients are deliberately
+ * approximate; usage and exact counts still take priority.
+ */
+export function estimateFlashTokens(text: string): number {
+  if (text.length < 256) return estimateTokens(text);
+  let total = 0;
+  for (let start = 0; start < text.length; start += 4096) {
+    const block = text.slice(start, start+4096);
+    let cjk = 0, other = 0, digits = 0, punctuation = 0, space = 0, upper = 0, lower = 0;
+    for (let i = 0; i < block.length; i++) {
+      const c = block.charCodeAt(i);
+      if (c >= 0x4e00 && c <= 0x9fff) cjk++;
+      else if (c > 127) other++;
+      else if (c >= 48 && c <= 57) digits++;
+      else if (c >= 65 && c <= 90) upper++;
+      else if (c >= 97 && c <= 122) lower++;
+      else if (c <= 32) space++;
+      else punctuation++;
+    }
+    const ascii = block.length - cjk - other;
+    let divisor = 3.6;
+    if (ascii >= 100) {
+      if (space < ascii * .04 && lower > ascii * .2 && upper > ascii * .2 && digits > ascii * .06 &&
+          punctuation < ascii * .09) divisor = 1.4;
+      else if (digits > ascii * .55) divisor = 2.05;
+      else if (digits > ascii * .23) divisor = 2.25;
+      else if (punctuation > ascii * .085) divisor = space > ascii * .25 ? 3.5 : 2.95;
+      else if (space > ascii * .1 && digits < ascii * .025 && punctuation < ascii * .05) divisor = 4.8;
+    }
+    total += cjk * .65 + other + ascii / divisor;
+  }
+  return Math.ceil(total) + 4;
+}
+
+export function estimatorFor(provider: string, model: string) {
+  return provider === "deepseek" && model.toLowerCase() === "deepseek-flash"
+    ? estimateFlashTokens : estimateTokens;
+}
+
+/** Immutable request messages, scoped to one model and one user turn. */
+export type MeasuredPrefix = { view: readonly object[]; input: number; raw: number };
+
+export function extendedBudget(previous: MeasuredPrefix | undefined, view: readonly object[], raw: number, factor: number) {
+  if (!previous || view.length < previous.view.length || raw < previous.raw ||
+      !previous.view.every((m, i) => m === view[i])) return undefined;
+  return previous.input + Math.ceil((raw - previous.raw) * Math.max(1, factor)) + 32;
+}
+
+/** The session meter and the automatic compaction trigger share this estimate. */
+export function estimateToolTokens(tools: { name: string; description: string; inputSchema: unknown }[], estimate = estimateTokens): number {
+  return tools.reduce((sum, t) => sum + estimate(t.name + t.description + JSON.stringify(t.inputSchema)), 0);
+}
+
 export function estimateMessagesTokens(
   messages: { content: { type: string; text?: string; content?: string; input?: unknown; name?: string }[] }[],
+  estimate = estimateTokens,
 ): number {
   let total = 0;
   for (const m of messages) {
     for (const b of m.content) {
       // Base estimate excludes display-only reasoning. queryLoop adds any model-specific replay.
       if (b.type === "thinking") continue;
-      if (b.type === "text") total += estimateTokens(b.text ?? "");
-      else if (b.type === "tool_result") total += estimateTokens(b.content ?? "");
+      if (b.type === "text") total += estimate(b.text ?? "");
+      else if (b.type === "tool_result") total += estimate(b.content ?? "");
       else if (b.type === "tool_use")
-        total += estimateTokens((b.name ?? "") + JSON.stringify(b.input ?? {}));
+        total += estimate((b.name ?? "") + JSON.stringify(b.input ?? {}));
       else if (b.type === "image") total += 1200; // provider-side image cost, roughly
     }
     total += 4;

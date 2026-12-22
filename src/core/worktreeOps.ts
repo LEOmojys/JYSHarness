@@ -10,8 +10,10 @@
  *   5. lock    —— 两个进程同时 worktree add/merge 会撞 index.lock。
  */
 import { spawn, spawnSync } from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { memoryPressure } from "../sandbox/resources.ts";
 
 const git = (cwd: string, args: string[], timeout = 180_000) =>
   spawnSync("git", args, { cwd, encoding: "utf8", timeout, maxBuffer: 32 * 1024 * 1024 });
@@ -25,8 +27,6 @@ export interface LockOptions {
   pollMs?: number;
 }
 
-const lockFile = (repoRoot: string) => path.join(repoRoot, ".harness", "repo.lock");
-
 /**
  * 判断一把锁是否已经失效。
  *
@@ -35,12 +35,6 @@ const lockFile = (repoRoot: string) => path.join(repoRoot, ".harness", "repo.loc
  */
 function staleReason(file: string): "owner-dead" | "too-old" | "live" {
   const STALE_MS = 10 * 60_000;
-  let age = 0;
-  try {
-    age = Date.now() - statSync(file).mtimeMs;
-  } catch {
-    return "live"; // 文件可能刚被释放，下一轮重新争取锁。
-  }
   let pid = 0;
   try {
     pid = Number(readFileSync(file, "utf8").trim());
@@ -63,27 +57,13 @@ function staleReason(file: string): "owner-dead" | "too-old" | "live" {
       return code === "ESRCH" ? "owner-dead" : "live";
     }
   }
-  return age > STALE_MS ? "too-old" : "live";
+  const stat = statSync(file, { throwIfNoEntry: false });
+  return stat && Date.now() - stat.mtimeMs > STALE_MS ? "too-old" : "live";
 }
 
-/**
- * 串行化会动 git 元数据的操作（worktree add/remove/merge/rebase）。
- *
- * 为什么必须有：`git worktree add` 与 `git merge` 都会写 .git/index 与 index.lock，
- * 两个任务同时触发时后到的直接失败（"Unable to create index.lock"）。
- * 这里用 O_EXCL 创建锁文件实现互斥，带超时轮询，进程崩溃留下的陈旧锁按 mtime 过期。
- */
-/**
- * 进程内串行化：同一个仓库的多个调用在**本进程内排队**，不靠抢文件锁。
- *
- * 为什么必须有：文件锁只能表达"有别人占着"，无法表达"是本进程的另一个调用占着"。
- * 只靠文件锁时，同进程的两个并发调用会互相等对方的文件锁（或者被误判成重入而直接失败）。
- * 实测：早期版本让同进程第二个调用直接报错，破坏了"两个任务排队执行"的正常用法。
- *
- * 注意：这里**不做可重入**。在锁内部再拿同一把锁会死等 —— 这是经典互斥语义，
- * 真要嵌套就得在外层把活干完，或者拆成两个不同的 key。
- */
+// 同一进程按仓库排队。异步调用链单独跟踪，避免持锁任务排在自己后面。
 const inProcChains = new Map<string, Promise<unknown>>();
+const lockContext = new AsyncLocalStorage<{ key: string; active: boolean }>();
 
 /**
  * 排队拿到"进程内通行证"后执行 fn。
@@ -95,9 +75,11 @@ const inProcChains = new Map<string, Promise<unknown>>();
 async function withInProcessLock<T>(
   key: string,
   waitMs: number,
+  deadline: number,
   fn: () => Promise<T>,
 ): Promise<{ ran: true; value: T } | { ran: false; error: string }> {
-  const prev = inProcChains.get(key) ?? Promise.resolve();
+  const queued = inProcChains.get(key);
+  const prev = queued ?? Promise.resolve();
   let release!: () => void;
   const gate = new Promise<void>((r) => {
     release = r;
@@ -108,7 +90,7 @@ async function withInProcessLock<T>(
   // 等待也要受 waitMs 约束：调用方说"最多等 80ms"，就不能在进程内悄悄等 400ms。
   let timer: NodeJS.Timeout | undefined;
   const acquired = await Promise.race([
-    prev.then(() => true),
+    prev.then(() => !queued || performance.now() < deadline),
     new Promise<boolean>((res) => {
       timer = setTimeout(() => res(false), waitMs);
     }),
@@ -137,25 +119,52 @@ export async function withRepoLock<T>(
   fn: () => Promise<T> | T,
   opts: LockOptions = {},
 ): Promise<{ ok: true; value: T } | { ok: false; error: string }> {
+  return withNamedLock(repoRoot, "repo.lock", fn, opts);
+}
+
+/** 队列只串行化隔离合并请求。顺序固定为先队列、后短时仓库锁。 */
+export function withMergeQueue<T>(repoRoot: string, fn: () => Promise<T>, opts: LockOptions = {}) {
+  return withNamedLock(repoRoot, "merge-queue.lock", fn, { waitMs: 600_000, ...opts });
+}
+
+async function withNamedLock<T>(
+  repoRoot: string, name: "repo.lock" | "merge-queue.lock", fn: () => Promise<T> | T, opts: LockOptions,
+): Promise<{ ok: true; value: T } | { ok: false; error: string }> {
   const canonical = canonicalPath(repoRoot);
-  const key = process.platform === "win32" ? canonical.toLowerCase() : canonical;
-  const waitMs = opts.waitMs ?? 30_000;
-  const res = await withInProcessLock(key, waitMs, () => withFileLock(repoRoot, fn, opts));
+  const normalized = process.platform === "win32" ? canonical.toLowerCase() : canonical;
+  const key = name === "repo.lock" ? normalized : "!" + normalized;
+  const parent = lockContext.getStore();
+  if (parent?.active && key <= parent.key) {
+    return { ok: false, error: (key === parent.key ? "不能重复获取同一仓库锁" : "嵌套仓库锁必须按路径升序获取") + "：" + key };
+  }
+  const waitMs = Math.max(0, opts.waitMs ?? 30_000);
+  const deadline = performance.now() + waitMs;
+  const file = path.join(canonical, ".harness", name);
+  const res = await withInProcessLock(key, waitMs, deadline, () => withFileLock(file, async () => {
+    const owner = { key, active: true };
+    try {
+      return await lockContext.run(owner, fn);
+    } finally {
+      owner.active = false;
+    }
+  }, deadline, opts.pollMs ?? 100));
   // 原样透传文件锁的结果，避免双层包裹把 ok:false 洗成 ok:true
   return res.ran ? res.value : { ok: false, error: res.error };
 }
 
 async function withFileLock<T>(
-  repoRoot: string,
+  file: string,
   fn: () => Promise<T> | T,
-  opts: LockOptions = {},
+  deadline: number,
+  pollMs: number,
 ): Promise<{ ok: true; value: T } | { ok: false; error: string }> {
-  const waitMs = opts.waitMs ?? 30_000;
-  const pollMs = opts.pollMs ?? 100;
-  const file = lockFile(repoRoot);
   mkdirSync(path.dirname(file), { recursive: true });
-  const started = Date.now();
+  // 两层等待共用一个截止时间。只限制等待，绝不强行解开仍在执行的操作。
+  const busy = { ok: false, error: "仓库被另一个操作占用：" + file } as const;
+  let first = true;
   for (;;) {
+    if (!first && performance.now() >= deadline) return busy;
+    first = false;
     try {
       writeFileSync(file, String(process.pid), { flag: "wx" });
       break;
@@ -169,22 +178,43 @@ async function withFileLock<T>(
        *   2. 锁文件存在但 pid 读不出来（极端竞态）→ 按 mtime 超过 10 分钟回收。
        * 只按 mtime 判的话，崩溃一次就要等满 10 分钟，实测用户会以为"卡死了"。
        */
-      const stale = staleReason(file);
-      if (stale === "owner-dead" || stale === "too-old") {
-        rmSync(file, { force: true });
-        continue;
-      }
-
-      if (Date.now() - started > waitMs) {
-        return { ok: false, error: "仓库被另一个操作占用（" + file + "）：" + (err instanceof Error ? err.message : String(err)) };
-      }
-      await new Promise((r) => setTimeout(r, pollMs));
+      if (staleReason(file) !== "live" && reclaimStaleLock(file)) continue;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) return busy;
+      await new Promise((r) => setTimeout(r, Math.min(remaining, Math.max(1, pollMs))));
     }
   }
   try {
     return { ok: true, value: await fn() };
   } finally {
+    // 锁被外部移除或替换时，不要误删新持有者的锁。
+    try {
+      if (readFileSync(file, "utf8") === String(process.pid)) rmSync(file, { force: true });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+  }
+}
+
+// 两个进程可能同时看到同一把旧锁。串行化回收并重新检查，防止后者误删新锁。
+function reclaimStaleLock(file: string, depth = 0): boolean {
+  const guard = file + ".reap";
+  try {
+    writeFileSync(guard, String(process.pid), { flag: "wx" });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+      // 回收进程也可能意外退出。用独立的下一层锁保护旧回收锁的清理。
+      if (depth < 2 && staleReason(guard) !== "live") reclaimStaleLock(guard, depth + 1);
+      return false;
+    }
+    throw err;
+  }
+  try {
+    if (staleReason(file) === "live") return false;
     rmSync(file, { force: true });
+    return true;
+  } finally {
+    rmSync(guard, { force: true });
   }
 }
 
@@ -200,10 +230,14 @@ export interface VerifyResult {
 }
 
 /** 在指定目录跑一条命令（验证用）。命令走 shell，便于 "npm test"、"pytest -q" 这类写法。 */
-export function runVerify(dir: string, command: string, timeoutMs = 600_000): Promise<VerifyResult> {
+export function runVerify(dir: string, command: string, timeoutMs = 600_000, taskId?: string, signal?: AbortSignal): Promise<VerifyResult> {
   const started = Date.now();
+  if (signal?.aborted) return Promise.resolve({ target: dir, ok: false, code: null, ms: 0, tail: "验证已取消" });
+  const pressure = memoryPressure();
+  if (pressure) return Promise.resolve({ target: dir, ok: false, code: null, ms: 0, tail: pressure + "，验证未启动，请释放内存后重试。" });
   return new Promise((resolve) => {
-    const child = spawn(command, { cwd: dir, shell: true, windowsHide: true, detached: process.platform !== "win32" });
+    const child = spawn(command, { cwd: dir, shell: true, windowsHide: true, detached: process.platform !== "win32",
+      env: taskId ? { ...process.env, JYS_TASK_ID: taskId } : process.env });
     let out = "";
     const push = (d: Buffer) => {
       out += d.toString("utf8");
@@ -211,27 +245,40 @@ export function runVerify(dir: string, command: string, timeoutMs = 600_000): Pr
     };
     child.stdout.on("data", push);
     child.stderr.on("data", push);
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      if (!child.pid) return;
+    let stopped: "timeout" | "cancelled" | undefined;
+    let killing: Promise<void> | undefined;
+    function stop(reason: "timeout" | "cancelled") {
+      if (stopped || !child.pid) return;
+      stopped = reason;
       if (process.platform === "win32") {
         // Kill descendants while the shell still owns the tree.
-        const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-        killer.once("error", () => child.kill("SIGKILL"));
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore", timeout: 10000 });
+        killing = new Promise<void>(done => {
+          killer.once("error", () => { child.kill("SIGKILL"); done(); });
+          killer.once("close", code => { if (code !== 0) child.kill("SIGKILL"); done(); });
+        });
       } else {
         try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
       }
-    }, timeoutMs);
-    child.on("error", (err) => {
+    }
+    const timer = setTimeout(() => stop("timeout"), timeoutMs);
+    const cancel = () => stop("cancelled");
+    signal?.addEventListener("abort", cancel, { once: true });
+    function cleanup() {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
+    }
+    child.on("error", (err) => {
+      cleanup();
       resolve({ target: dir, ok: false, code: null, ms: Date.now() - started, tail: "spawn error: " + err.message });
     });
-    child.on("close", (code) => {
-      clearTimeout(timer);
+    child.on("close", async (code) => {
+      cleanup();
+      await killing;
       const output = out.trim().split(/\r?\n/).slice(-25).join("\n");
-      resolve({ target: dir, ok: !timedOut && code === 0, code: timedOut ? 124 : code, ms: Date.now() - started,
-        tail: timedOut ? `${output}\n验证超时（${timeoutMs} ms）`.trim() : output });
+      resolve({ target: dir, ok: !stopped && code === 0, code: stopped === "timeout" ? 124 : stopped ? null : code, ms: Date.now() - started,
+        tail: stopped === "timeout" ? `${output}\n验证超时（${timeoutMs} ms）`.trim() : stopped ? "验证已取消" : output });
     });
   });
 }
@@ -244,7 +291,7 @@ export function runVerify(dir: string, command: string, timeoutMs = 600_000): Pr
  */
 export function canonicalPath(p: string): string {
   try {
-    // Windows 上 git 可能给 8.3 短名（假烟桑~1），path.join 给长名（假烟桑··）——
+    // Windows 上 git 可能给 8.3 短名（PROGRA~1），path.join 给长名（Program Files）——
     // 字符串比较会永远不等。realpathSync.native 拿到文件系统真实路径，两边才对得上。
     return realpathSync.native(p);
   } catch {
@@ -254,10 +301,10 @@ export function canonicalPath(p: string): string {
 
 export function branchPaths(repoRoot: string): Map<string, string> {
   const map = new Map<string, string>();
-  const r = git(repoRoot, ["worktree", "list", "--porcelain"]);
+  const r = git(repoRoot, ["worktree", "list", "--porcelain", "-z"]);
   let current: string | null = null;
-  for (const line of String(r.stdout ?? "").split(/\r?\n/)) {
-    if (line.startsWith("worktree ")) current = canonicalPath(line.slice("worktree ".length).trim());
+  for (const line of String(r.stdout ?? "").split("\0")) {
+    if (line.startsWith("worktree ")) current = canonicalPath(line.slice("worktree ".length));
     else if (line.startsWith("branch ") && current) {
       map.set(line.slice("branch ".length).trim().replace(/^refs\/heads\//, ""), current);
     }

@@ -179,7 +179,6 @@ test("layering: sandbox code does not import tools (shared truncation lives in u
 test("tools: identical read-only calls in one batch run once and are marked deduped", async () => {
   const { queryLoop } = await import("../src/core/query.ts");
   const { emptyRuleSet } = await import("../src/permissions/rules.ts");
-  const { Logger } = await import("../src/util/log.ts");
   let calls = 0;
   const read = tool({
     name: "Read",

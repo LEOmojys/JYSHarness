@@ -12,19 +12,6 @@ import { guardPath } from "../src/sandbox/paths.ts";
 
 const logger = new Logger("error");
 
-function sessionAt(root: string, turns: unknown[], settings: Record<string, unknown> = {}) {
-  return new Session({
-    workspaceRoot: root,
-    settings: { permissionMode: "bypassPermissions", sandboxMode: "workspace-write", maxTurns: 6, maxTokens: 256, ...settings },
-    rules: emptyRuleSet(),
-    provider: new MockProvider(turns as never),
-    model: "mock-1",
-    logger,
-    approve: async () => "allow",
-    enableSubagent: true,
-  });
-}
-
 async function drain(gen: AsyncGenerator<unknown, void>) {
   for await (const _ev of gen) {
     /* drain */
@@ -145,7 +132,6 @@ test("subagent: aborting the parent stops the child", async () => {
     id: "slow",
     model: "mock-1",
     async *stream(req: { messages: { role: string; content: unknown[] }[] }) {
-      const isChild = JSON.stringify(req).includes("subagent_brief") || req.messages.length >= 1;
       // 父第一轮：发起 Agent 调用；其余：子 Agent 无限拖延
       const hasAgentUse = JSON.stringify(req.messages).includes("\"name\":\"Agent\"") === false && childTurns === 0;
       if (!hasAgentUse) {

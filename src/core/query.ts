@@ -10,34 +10,36 @@
  *   4. execute tools (parallel read batches, serial write batches)
  *   5. stop hooks, then either continue or terminate
  */
-import { checkObservation, collectWriteGroup, pushMetaNote } from "./toolSchedule.ts";
-import { pruneResult, recordObservation, timingEvent, toolFeedback } from "./toolSchedule.ts";
-import { createHash } from "node:crypto";
+import {
+  checkObservation, collectWriteGroup, pushMetaNote, PRUNE_BUDGET,
+  pruneResult, recordObservation, timingEvent, toolFeedback,
+} from "./toolSchedule.ts";
 import type { AssistantMessage, Message, ToolResultBlock, ToolUseBlock, Usage } from "./types.ts";
 import { toolResultMessage } from "./types.ts";
+import type { TaskApprovals } from "../permissions/approvals.ts";
 import { gateCall, toResultBlock } from "./gate.ts";
 import { mapWithLimit, stableKey } from "../util/async.ts";
-import { estimateTokens, type TokenCalibrator } from "../util/tokens.ts";
+import { estimatorFor, estimateMessagesTokens, estimateToolTokens, extendedBudget, type MeasuredPrefix, type TokenCalibrator } from "../util/tokens.ts";
+import { outputBudget, outputCap, windowFor } from "../context/limits.ts";
 import { projectModelHistory } from "../context/modelHistory.ts";
+import { redactSecrets } from "../util/redact.ts";
 import type { ToolHealth } from "./toolHealth.ts";
 import type { ModelProvider, ProviderError } from "../providers/types.ts";
 import { ProviderError as PE } from "../providers/types.ts";
 import {
   applySummary,
   compactCheap,
-  compactLocally,
   snip,
   splitForSummary,
-  summaryBudgetChars,
   contextTokens,
   summarizeTranscript,
   DEFAULT_COMPACTION,
+  deriveCompaction,
   type CompactionConfig,
 } from "../context/compaction.ts";
 import type { Tool, ToolContext, ToolResult } from "../tools/types.ts";
 import { executeCall, partitionCalls, prepareCall, type PreparedCall } from "../tools/registry.ts";
-import { decidePermission, type DecisionContext, type PermissionDecision } from "../permissions/engine.ts";
-import { permissionContentFor } from "../permissions/rules.ts";
+import type { DecisionContext, PermissionDecision } from "../permissions/engine.ts";
 import { runHooks, type HookDefinition, type HookEvent } from "../hooks/hooks.ts";
 import type { Logger } from "../util/log.ts";
 
@@ -55,6 +57,7 @@ export interface QueryParams {
   tools: Tool[];
   preloadedToolMap: Map<string, Tool>;
   permission: DecisionContext;
+  approvals?: TaskApprovals;
   toolContext: ToolContext;
   hooks?: Partial<Record<HookEvent, HookDefinition[]>>;
   logger: Logger;
@@ -63,13 +66,13 @@ export interface QueryParams {
   maxTokens: number;
   temperature?: number;
   compaction?: CompactionConfig;
-  /** Model context window; only used to size the summary request. */
+  /** Model context window in tokens. */
   contextWindow?: number;
   /**
    * 备用模型：主模型不可用时（认证失败、限流耗尽、5xx）切一次。
    * 同一 provider 内换模型 —— 跨厂商需要独立的 Key/BaseURL，不做假配置。
    */
-  fallback?: { provider: ModelProvider; model: string };
+  fallback?: { provider: ModelProvider; model: string; contextWindow?: number };
   /** 连续失败的工具会被短路一段时间（会话级状态）。 */
   toolHealth?: ToolHealth;
   /**
@@ -148,7 +151,9 @@ const ESCALATED_MAX_TOKENS = 32_000;
 const MAX_TRANSIENT_RETRIES = 3;
 
 export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEvent, TerminalReason> {
-  const compactionCfg = params.compaction ?? DEFAULT_COMPACTION;
+  let activeWindow = windowFor(params.provider, params.model, params.contextWindow);
+  let compactionCfg = params.compaction ?? deriveCompaction(activeWindow);
+  let calibrator = params.calibrator;
   // 这两个是"当前生效"的模型，切备用时只改它们，不动 params。
   let activeProvider = params.provider;
   let activeModel = params.model;
@@ -179,133 +184,165 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
     budgetNudgeSent: false };
 
   const requestTools = params.tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
-  const overheadTokens = estimateTokens(params.systemPrompt) + requestTools.reduce(
-    (sum, tool) => sum + estimateTokens(tool.name + tool.description + JSON.stringify(tool.inputSchema)), 0,
-  );
+  let estimate = estimatorFor(activeProvider.id, activeModel);
+  const overhead = () => estimate(params.systemPrompt) + estimateToolTokens(requestTools, estimate);
+  let overheadTokens = overhead();
+  // Messages are replaced, never edited in place. Recount only new blocks.
+  let costs = new WeakMap<Message, number>();
   const budget = (messages: Message[]) => {
-    let tokens = overheadTokens + contextTokens(messages);
-    if (activeProvider.id === "deepseek" && requestTools.length) {
-      for (const m of messages) for (const b of m.content) {
-        if (b.type === "thinking" && b.deepseekToolModel === activeModel) tokens += estimateTokens(b.text);
+    let tokens = overheadTokens;
+    for (const m of messages) {
+      let cost = costs.get(m);
+      if (cost === undefined) {
+        cost = estimateMessagesTokens([m], estimate);
+        if (activeProvider.id === "deepseek" && requestTools.length) for (const b of m.content) {
+          if (b.type === "thinking" && b.deepseekToolModel === activeModel) cost += estimate(b.text);
+        }
+        costs.set(m, cost);
       }
+      tokens += cost;
     }
     return tokens;
   };
   const runtimeAnchor = params.messages.at(-1);
-  const prefixBudget = Math.min(compactionCfg.targetTokens, DEFAULT_COMPACTION.targetTokens);
+  const attached = new WeakMap<Message, Message>();
+  const attach = (view: Message[]) => withEphemeral(view, params.ephemeralContext, runtimeAnchor, attached);
+  // A cache hit still occupies the full window. Reuse the measured size only
+  // for an unchanged request prefix, never its old ratio for a cheaper suffix.
+  let previous: MeasuredPrefix | undefined;
+  // Reuse only the excerpts actually needed by a 413 retry. The next tool's
+  // fresh evidence should remain intact, and no excerpt belongs in storage.
+  const overflowView = new WeakMap<Message, Message>();
+
   // A query-local immutable view, never stored in the transcript. Keep the
   // prefix unchanged across appends; reproject only on actual window pressure.
   let frozen = new WeakMap<Message, Message>();
   let projectedOnce = false;
-  const prepareMessages = (messages: Message[]) => {
+  const prepareMessages = (history: Message[]) => {
+    const messages = state.hasAttemptedReactiveCompact ? history.map(m => overflowView.get(m) ?? m) : history;
     // Rewriting old results invalidates the rest of a cached prefix. For
     // DeepSeek, keep that prefix (and its evidence) when there is headroom.
     // Keep the existing projection and hard overflow recovery under pressure.
-    if (activeProvider.id !== "deepseek") return withEphemeral(projectModelHistory(messages), params.ephemeralContext, runtimeAnchor);
-    let view = projectedOnce ? messages.map(m => frozen.get(m) ?? m) : messages;
+    if (activeProvider.id !== "deepseek") return attach(projectModelHistory(messages));
+    const view = projectedOnce ? messages.map(m => frozen.get(m) ?? m) : messages;
     // At the start of a query, shrink a long restored history before sending it.
     // During the tool loop the provider has already cached this prefix. Keep
     // appending until the soft limit actually requires reclaiming space.
-    const trigger = state.turnCount === 1 ? prefixBudget : compactionCfg.softLimit;
-    if (budget(view) >= trigger || state.lastInputTokens >= trigger) {
+    const trigger = state.turnCount === 1 ? Math.min(compactionCfg.targetTokens, DEFAULT_COMPACTION.targetTokens) : compactionCfg.softLimit;
+    const pending = attach(view);
+    const raw = budget(pending);
+    if ((extendedBudget(previous, pending, raw, calibrator?.factor() ?? 1) ?? raw) >= trigger || state.lastInputTokens >= trigger) {
       const projected = projectModelHistory(messages);
       if (projected !== messages) {
         frozen = new WeakMap();
         for (let i = 0; i < messages.length; i++) if (messages[i] !== projected[i]) frozen.set(messages[i]!, projected[i]!);
         projectedOnce = true;
-        view = projected;
+        return attach(projected);
       }
     }
-    return withEphemeral(view, params.ephemeralContext, runtimeAnchor);
+    return pending;
   };
 
-  let summaryUsage: Usage | undefined;
+  const summaryUsage: Usage[] = [];
+  let incomplete = false;
   const summarize = (messages: Message[]) => {
-    summaryUsage = undefined;
+    incomplete = false;
+    if (params.signal.aborted || params.approvals?.current() === false) return null;
     return summarizeTranscript(activeProvider, activeModel, messages, {
-      maxChars: summaryBudgetChars(params.contextWindow),
+      contextWindow: activeWindow,
+      maxTokens: Math.min(2048, outputCap(activeProvider, activeModel)),
       signal: params.signal,
-      onUsage: (usage) => { summaryUsage = usage; },
+      onUsage: usage => summaryUsage.push(usage),
+      isCurrent: () => params.approvals?.current() !== false,
+      onIncomplete: () => { incomplete = true; },
     });
   };
 
-  while (true) {
+  // Re-enter the same turn after a failover, including projection, counts and
+  // compression. Never carry the primary endpoint's exact count or calibration.
+  let switching = false;
+  function switchModel(fallback: NonNullable<QueryParams["fallback"]>) {
+    state.usingFallback = true;
+    switching = true;
+    activeProvider = fallback.provider;
+    activeModel = fallback.model;
+    estimate = estimatorFor(activeProvider.id, activeModel);
+    overheadTokens = overhead();
+    costs = new WeakMap();
+    previous = undefined;
+    activeWindow = Math.min(activeWindow, windowFor(activeProvider, activeModel, fallback.contextWindow));
+    const next = deriveCompaction(activeWindow);
+    compactionCfg = { ...next, softLimit: Math.min(next.softLimit, compactionCfg.softLimit),
+      targetTokens: Math.min(next.targetTokens, compactionCfg.targetTokens) };
+    state.lastInputTokens = 0;
+    state.maxTokensOverride = undefined;
+    calibrator = undefined;
+    projectedOnce = false;
+  }
+
+  nextTurn: while (true) {
+    if (params.approvals?.current() === false) {
+      yield { type: "notice", level: "warn", text: "权限或临时授权已更新，本次任务停止。请按新设置重新发送。" };
+      yield { type: "done", reason: "aborted", turns: state.turnCount };
+      return "aborted";
+    }
     if (params.signal.aborted) {
       yield { type: "done", reason: "aborted", turns: state.turnCount };
       return "aborted";
     }
-    if (state.turnCount >= params.maxTurns) {
-      yield { type: "done", reason: "blocking_limit", turns: state.turnCount };
-      return "blocking_limit";
+    if (!switching) {
+      if (state.turnCount >= params.maxTurns) {
+        yield { type: "done", reason: "blocking_limit", turns: state.turnCount };
+        return "blocking_limit";
+      }
+      state.turnCount++;
+      yield { type: "turn_start", turn: state.turnCount };
+
+      if (state.readOnlyStreak === 3) {
+        pushMetaNote(
+          state,
+          params.onState,
+          "You have spent " + state.readOnlyStreak + " consecutive steps only reading or checking. " +
+            "Batch independent lookups. If evidence is sufficient, complete the requested work; otherwise target the missing fact. " +
+            "Verify with the tools available; do not claim unrun tests passed.",
+        );
+      }
+
+      // 预算耗尽前给一次收敛提示：合批、别重复验证、完成最小验证后收尾。
+      const nudgeAt = Math.max(1, Math.min(15, Math.ceil(params.maxTurns * 0.15)));
+      const remainingTurns = params.maxTurns - state.turnCount;
+      if (!state.budgetNudgeSent && remainingTurns === nudgeAt) {
+        state.budgetNudgeSent = true;
+        pushMetaNote(
+          state,
+          params.onState,
+          "Budget notice: " + remainingTurns + " model turns remain. Batch independent reads/searches into one turn, " +
+            "do not repeat unchanged checks. Finish the requested work and report what you could actually verify.",
+        );
+      }
     }
-    state.turnCount++;
+    switching = false;
     state.countedThisTurn = false;
-    yield { type: "turn_start", turn: state.turnCount };
-
-    if (state.readOnlyStreak === 3) {
-      pushMetaNote(
-        state,
-        params.onState,
-        "You have spent " + state.readOnlyStreak + " consecutive steps only reading or checking. " +
-          "Batch independent lookups. If evidence is sufficient, complete the requested work; otherwise target the missing fact. " +
-          "Verify with the tools available; do not claim unrun tests passed.",
-      );
-    }
-
-    // 预算耗尽前给一次收敛提示：合批、别重复验证、完成最小验证后收尾。
-    const nudgeAt = Math.max(1, Math.min(15, Math.ceil(params.maxTurns * 0.15)));
-    const remainingTurns = params.maxTurns - state.turnCount;
-    if (!state.budgetNudgeSent && remainingTurns === nudgeAt) {
-      state.budgetNudgeSent = true;
-      pushMetaNote(
-        state,
-        params.onState,
-        "Budget notice: " + remainingTurns + " model turns remain. Batch independent reads/searches into one turn, " +
-          "do not repeat unchanged checks. Finish the requested work and report what you could actually verify.",
-      );
-    }
 
     // ---------- 1. proactive compaction ----------
     // 每轮的固定开销：系统提示 + 工具定义。它们不进 messages，但真的占窗口。
-    // 不算它们的话，4k 小窗口上光这两项就吃掉 46%，等到"消息超 75%"时其实早就爆了。
     let requestMessages = prepareMessages(state.messages);
 
-    // L1 先免费减重；L3 摘要在 snip 之前跑（snip 会把要摘要的内容直接删掉）。
-    const compacted = contextTokens(requestMessages) > compactionCfg.softLimit
-      ? compactCheap(state.messages, compactionCfg)
-      : undefined;
-    if (compacted?.applied.length) {
-      state.messages = compacted.messages;
-      requestMessages = prepareMessages(state.messages);
-      // onState 必须在 yield 之前：会话收到 compaction 事件时会用 this.messages
-      // 写检查点。顺序反了就会把**压缩前**的数组写成检查点，重启后条数与内存对不上。
-      try {
-        params.onState?.(state.messages);
-      } catch {
-        /* 状态镜像失败不影响压缩本身 */
-      }
-      yield {
-        type: "compaction",
-        applied: compacted.applied,
-        tokensBefore: compacted.tokensBefore,
-        tokensAfter: compacted.tokensAfter,
-      };
-    }
-    // 只在真的越过触发器（默认 75% 窗口）时才摘要。
-    // 之前这里只看 targetTokens（40%），于是"超过 75% 才压缩"的说明是假的：
-    // 上下文一到 40% 就被摘要掉，白白多付一次模型调用和一次缓存失效。
-    // 两个触发器取"更保守"的那个：
-    //   1. 估算 + 固定开销 超过 softLimit；
-    //   2. 上一轮**真实** inputTokens 已经超过 softLimit（估算偏低时的兜底）。
+    // 先精简工具结果，仍超限时尝试摘要，只有摘要不可用才裁剪。
+    // 压缩目标仅在触发后使用。缺少精确计数时，上一轮真实输入也参与判断。
     // 估算值乘以校准系数：真实/估算的偏差在同一模型同一台机器上通常很稳定。
-    const factor = params.calibrator?.factor() ?? 1;
+    const factor = calibrator?.factor() ?? 1;
     const rawEstimate = budget(requestMessages);
-    let effective = Math.round(rawEstimate * factor);
+    let extended = extendedBudget(previous, requestMessages, rawEstimate, factor);
+    let effective = extended ?? Math.round(rawEstimate * factor);
     const actual = state.lastInputTokens;
     let countedExactly = false;
+    const initialView = requestMessages;
+    const outputFor = (input: number) => outputBudget(activeWindow, input,
+      Math.min(state.maxTokensOverride ?? params.maxTokens, outputCap(activeProvider, activeModel)));
 
     // 接近阈值时问服务商要精确值：这是唯一"真"的数，估算和校准都只是逼近它。
-    // 只在 60%–阈值之间问一次，既不每轮都付一次网络往返，也不会在临界点上赌估算。
+    // 达到软上限的 60% 后，每轮至多请求一次精确计数。
     if (
       params.countTokens !== "off" &&
       !state.countedThisTurn &&
@@ -319,18 +356,47 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
           system: params.systemPrompt,
           messages: requestMessages,
           tools: requestTools,
-          maxTokens: state.maxTokensOverride ?? params.maxTokens,
+          maxTokens: Math.max(1, outputFor(effective)),
           signal: params.signal,
         })
         .catch(() => null);
-      if (typeof exact === "number" && exact > 0) {
+      if (typeof exact === "number" && Number.isFinite(exact) && exact > 0) {
         effective = exact;
         countedExactly = true;
         // 精确值同时喂给校准器：以后没联网也能更准。
-        params.calibrator?.record(rawEstimate, exact);
+        calibrator?.record(rawEstimate, exact);
       }
     }
-    if (effective > compactionCfg.softLimit || (!countedExactly && actual > compactionCfg.softLimit)) {
+    if (params.signal.aborted || params.approvals?.current() === false) {
+      yield { type: "done", reason: "aborted", turns: state.turnCount };
+      return "aborted";
+    }
+    let pressure = effective > compactionCfg.softLimit || (!countedExactly && actual > compactionCfg.softLimit);
+    const originals = new Map<Message, Message>();
+    if (pressure && !params.signal.aborted) {
+      // Count the full request before any irreversible change. When the tools
+      // or system prompt tip it over the limit, cheap compression can still help.
+      const compacted = compactCheap(state.messages, { ...compactionCfg, softLimit: 0 });
+      if (compacted.applied.length) {
+        const view = prepareMessages(compacted.messages);
+        const reduced = budget(view);
+        if (reduced < rawEstimate) {
+          pressure = Math.round(reduced * (countedExactly ? effective / rawEstimate : factor)) > compactionCfg.softLimit;
+          // If we still need a handoff, render its evidence before replacing
+          // the old tool outputs with placeholders. Keep the compacted tail.
+          if (pressure) compacted.messages.forEach((m, i) => {
+            if (m !== state.messages[i]) originals.set(m, state.messages[i]);
+          });
+          state.messages = compacted.messages;
+          requestMessages = view;
+          try { params.onState?.(state.messages); } catch { /* mirror is best effort */ }
+          yield { type: "compaction", applied: compacted.applied,
+            tokensBefore: compacted.tokensBefore, tokensAfter: compacted.tokensAfter };
+        }
+      }
+    }
+    if (pressure && !params.signal.aborted) {
+      const historyBeforeSummary = state.messages;
       const beforeSummary = contextTokens(state.messages);
       const pre = await runHooks(
         params.hooks?.PreCompact,
@@ -340,16 +406,26 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
       if (pre.additionalContext) {
         yield { type: "notice", level: "info", text: "compact hook: " + pre.additionalContext };
       }
-      const split = splitForSummary(state.messages, compactionCfg.keepRecentMessages);
+      // A fixed message count can fill a small window immediately after every
+      // summary. Aim for the same target/trigger ratio within the usable space.
+      const available = Math.max(0, compactionCfg.softLimit - overheadTokens);
+      const tailBudget = available * Math.min(1, compactionCfg.targetTokens / Math.max(1, compactionCfg.softLimit));
+      const split = splitForSummary(state.messages, compactionCfg.keepRecentMessages, tailBudget,
+        messages => budget(messages) - overheadTokens);
       // 只摘要"老前缀"；最近几条原样留着，否则用户刚说的话会被摘要复述覆盖。
       // older 为空 = 没有可分的老前缀（消息少但每条很大）：这时**不摘要**，
       // 否则整段历史会被一条有损摘要替换掉，用户刚发的指令直接消失。
-      const source = split.older.length ? split.older : [];
+      const source = split.older;
       const summary = source.length
-        ? await summarize(source)
+        ? await summarize(source.map(m => originals.get(m) ?? m))
         : null;
-      if (source.length && summaryUsage) yield recordUsage(state, summaryUsage);
-      if (summary && split.older.length) {
+      originals.clear();
+      for (const usage of summaryUsage.splice(0)) yield recordUsage(state, usage);
+      if (params.signal.aborted || params.approvals?.current() === false) {
+        yield { type: "done", reason: "aborted", turns: state.turnCount };
+        return "aborted";
+      }
+      if (summary && contextTokens([summary]) < contextTokens(source)) {
         state.messages = applySummary(split, summary);
         try {
           params.onState?.(state.messages);
@@ -362,7 +438,12 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
           tokensBefore: beforeSummary,
           tokensAfter: contextTokens(state.messages),
         };
-      } else {
+      } else if (incomplete) {
+        // Avoid submitting the entire uncompressed history or paying for the
+        // same set of parts again through the overflow retry.
+        yield { type: "done", reason: "model_error", turns: state.turnCount, error: "摘要未完成，已保留当前上下文。请稍后重试。" };
+        return "model_error";
+      } else if (source.length && !summary) {
         // 摘要不可用（没有 provider / 请求失败）时才退回 snip，并且明确告诉用户。
         const fallback = snip(state.messages, compactionCfg.keepRecentMessages);
         if (fallback.dropped > 0) {
@@ -379,13 +460,11 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
             tokensAfter: contextTokens(state.messages),
           };
         }
-        yield {
-          type: "notice",
-          level: "warn",
-          text: "context summary failed; fell back to dropping old turns",
-        };
+        yield { type: "notice", level: "warn", text: fallback.dropped
+          ? "context summary failed; fell back to dropping old turns"
+          : "context summary failed; retained existing history" };
       }
-      requestMessages = prepareMessages(state.messages);
+      if (state.messages !== historyBeforeSummary) requestMessages = prepareMessages(state.messages);
     }
 
     // ---------- 2. stream the model call ----------
@@ -394,14 +473,23 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
     let transientAttempt = 0;
 
     while (true) {
+      if (params.signal.aborted || params.approvals?.current() === false) {
+        yield { type: "done", reason: "aborted", turns: state.turnCount };
+        return "aborted";
+      }
       try {
         state.lastEstimate = budget(requestMessages);
+        const input = (countedExactly || extended !== undefined) && requestMessages === initialView
+          ? effective : Math.ceil(state.lastEstimate * Math.max(1, factor));
+        const maxTokens = outputFor(input);
+        if (maxTokens < 1) throw new PE("prompt_too_long",
+          "Input and safety margin exhaust the model window. Shorten the input or check the configured window.");
         const request = {
           model: activeModel,
           system: params.systemPrompt,
           messages: requestMessages,
           tools: requestTools,
-          maxTokens: state.maxTokensOverride ?? params.maxTokens,
+          maxTokens,
           temperature: params.temperature,
           signal: params.signal,
         };
@@ -453,7 +541,7 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
           yield {
             type: "notice",
             level: "warn",
-            text: "输出预算被推理过程吃光了（推理模型），正在用更大的 max_tokens 重试",
+            text: "输出预算被推理过程吃光了（推理模型），将按当前可用窗口调整输出额度",
           };
         }
         assistant = assembled;
@@ -488,38 +576,55 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
             continue;
           }
           if (!state.usingFallback && params.fallback) {
-            state.usingFallback = true;
-            activeProvider = params.fallback.provider;
-            activeModel = params.fallback.model;
-            transientAttempt = 0;
+            switchModel(params.fallback);
             yield {
               type: "notice",
               level: "warn",
               text: "primary model kept failing (" + pe.kind + "); switching to fallback " + activeModel,
             };
-            continue;
+            continue nextTurn;
           }
           yield { type: "done", reason: "model_error", turns: state.turnCount, error: pe.message };
           return "model_error";
         }
 
         if (pe.kind === "prompt_too_long") {
+          previous = undefined;
+          extended = undefined;
           // Continue site: reactive compact, exactly once.
           if (!state.hasAttemptedReactiveCompact) {
             const keepRecent = Math.max(4, Math.floor(compactionCfg.keepRecentMessages / 2));
-            const aggressive = compactLocally(state.messages, {
-              ...compactionCfg,
-              softLimit: 0,
-              targetTokens: Math.floor(compactionCfg.targetTokens / 2),
-              keepRecentMessages: keepRecent,
-            });
-            const split = splitForSummary(aggressive.messages, keepRecent);
+            // Keep the prefix available until a usable summary exists. Snipping
+            // first would feed the model just a "[snip]" marker and the tail.
+            const history = state.messages;
+            const before = contextTokens(requestMessages);
+            const split = splitForSummary(state.messages, keepRecent);
             const summary = split.older.length
               ? await summarize(split.older)
               : null;
-            if (split.older.length && summaryUsage) yield recordUsage(state, summaryUsage);
-            state.messages = summary ? applySummary(split, summary) : aggressive.messages;
-            requestMessages = prepareMessages(state.messages);
+            for (const usage of summaryUsage.splice(0)) yield recordUsage(state, usage);
+            if (params.signal.aborted || params.approvals?.current() === false) {
+              yield { type: "done", reason: "aborted", turns: state.turnCount };
+              return "aborted";
+            }
+            if (summary && contextTokens([summary]) < contextTokens(split.older)) {
+              state.messages = applySummary(split, summary);
+            } else if (incomplete) {
+              yield { type: "done", reason: "prompt_too_long", turns: state.turnCount, error: "应急摘要未完成，已保留当前上下文。" };
+              return "prompt_too_long";
+            } else if (!summary && split.older.length) {
+              const fallback = snip(state.messages, keepRecent);
+              state.messages = fallback.messages;
+              if (fallback.dropped) yield { type: "notice", level: "warn", text: "context summary failed; fell back to dropping old turns" };
+            }
+            const view = prepareMessages(state.messages);
+            const retryView = projectModelHistory(view, { overflow: true });
+            // Keep an exact count only for the same request. Rebuilding an
+            // unchanged ephemeral suffix must not lose a confirmed overflow.
+            if (history !== state.messages || retryView !== view) requestMessages = retryView;
+            for (let i = 0; i < view.length; i++) {
+              if (retryView[i] !== view[i]) overflowView.set(state.messages[i], retryView[i]);
+            }
             state.hasAttemptedReactiveCompact = true;
             try {
               params.onState?.(state.messages);
@@ -530,8 +635,9 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
             yield {
               type: "compaction",
               applied: ["reactive_compact"],
-              tokensBefore: aggressive.tokensBefore,
-              tokensAfter: contextTokens(state.messages),
+              viewOnly: state.messages === history,
+              tokensBefore: before,
+              tokensAfter: contextTokens(requestMessages),
             };
             continue;
           }
@@ -541,16 +647,13 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
 
         // 认证失败/服务端错误：先看有没有备用模型，没有才报错。
         if (!state.usingFallback && params.fallback) {
-          state.usingFallback = true;
-          activeProvider = params.fallback.provider;
-          activeModel = params.fallback.model;
-          transientAttempt = 0;
+          switchModel(params.fallback);
           yield {
             type: "notice",
             level: "warn",
             text: "primary model failed (" + pe.kind + "); switching to fallback " + activeModel,
           };
-          continue;
+          continue nextTurn;
         }
 
         // 认证失败几乎总是配置问题，给一句能直接行动的提示，别只抛 401 原文。
@@ -578,11 +681,16 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
     }
     yield { type: "assistant_message", message: assistant };
 
+    previous = undefined;
     if (usage) {
       // 真实输入 = 未命中 + 缓存读 + 缓存写。
       const actualInput = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheCreationTokens ?? 0);
       state.lastInputTokens = actualInput;
-      if (state.lastEstimate > 0) params.calibrator?.record(state.lastEstimate, actualInput);
+      if (activeProvider.id === "deepseek" && !state.hasAttemptedReactiveCompact &&
+          Number.isSafeInteger(actualInput) && actualInput > 0 && (usage.cacheReadTokens ?? 0) >= actualInput / 2) {
+        previous = { view: requestMessages, input: actualInput, raw: state.lastEstimate };
+      }
+      if (state.lastEstimate > 0) calibrator?.record(state.lastEstimate, actualInput);
       yield recordUsage(state, usage);
       yield timingEvent(state);
     }
@@ -591,11 +699,11 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
     if (assistant.stopReason === "max_tokens" && assistant.content.length === 0) {
       // 空内容 + 被截断：没有可展示的回复，只能升级预算重来（不是"答完了"）。
       if (state.maxTokensOverride === undefined) {
-        state.maxTokensOverride = ESCALATED_MAX_TOKENS;
+        state.maxTokensOverride = Math.max(params.maxTokens, ESCALATED_MAX_TOKENS);
         yield {
           type: "notice",
           level: "info",
-          text: "empty reply truncated by the output cap; retrying with max_tokens=" + ESCALATED_MAX_TOKENS,
+          text: "empty reply truncated, retrying within the remaining context window",
         };
         state.messages = [...state.messages];
         continue;
@@ -603,8 +711,8 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
     }
     if (assistant.stopReason === "max_tokens") {
       if (state.maxTokensOverride === undefined) {
-        state.maxTokensOverride = ESCALATED_MAX_TOKENS;
-        yield { type: "notice", level: "info", text: "output truncated; retrying with a larger cap" };
+        state.maxTokensOverride = Math.max(params.maxTokens, ESCALATED_MAX_TOKENS);
+        yield { type: "notice", level: "info", text: "output truncated, retrying within the remaining context window" };
         continue;
       }
       if (state.maxTokensRecovery < MAX_OUTPUT_RECOVERY) {
@@ -697,6 +805,7 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
     for (const call of prepared) {
       const block = await gateCall(call, params);
       if (block) {
+        block.content = redactSecrets(block.content);
         results.push(block);
         // Blocked calls still surface in the UI: silence would look like a hang.
         yield {
@@ -861,8 +970,17 @@ async function timedExecute(
     };
   }
 
-  const result = await executeCall(call, { ...params.toolContext, signal: params.signal });
-  params.toolHealth?.record(call.request.name, Boolean(result.isError));
+  if (params.signal.aborted || params.approvals?.current() === false || (call.checkApproval && !call.checkApproval())) {
+    const reason = "permission_changed";
+    params.approvals?.record({ tool: call.request.name, origin: params.toolContext.depth ? "subagent" : "main", behavior: "deny", reason });
+    return { result: { content: "操作已取消或权限、目标发生变化，请重新发起请求。", isError: true }, durationMs: 0 };
+  }
+  const result = await executeCall(call, {
+    resultBudget: PRUNE_BUDGET,
+    ...params.toolContext, signal: params.signal, readRules: params.permission.rules, checkApproval: call.checkApproval,
+  });
+  // A capacity refusal did not execute the tool. Don't trip its circuit breaker.
+  if (!result.metadata?.resourceBlocked) params.toolHealth?.record(call.request.name, Boolean(result.isError));
 
   const post = await runHooks(
     params.hooks?.PostToolUse,
@@ -907,18 +1025,20 @@ async function timedExecute(
     }
   }
   const durationMs = Date.now() - started; state.toolMs += durationMs; // 统一出口累加工具用时
-  return { result: { ...result, content: pruneResult(content) }, durationMs };
+  // Hooks can add diagnostics after the registry has sanitised the tool body.
+  return { result: { ...result, content: pruneResult(redactSecrets(content)) }, durationMs };
 }
 
 /** Attach runtime data once to the initiating request, keeping the prefix stable within a turn. */
-export function withEphemeral(messages: Message[], suffix?: string, anchor?: Message): Message[] {
+export function withEphemeral(messages: Message[], suffix?: string, anchor?: Message, attached?: WeakMap<Message, Message>): Message[] {
   if (!suffix || messages.length === 0) return messages;
   const anchoredIndex = anchor?.role === "user" ? messages.indexOf(anchor) : -1;
   const index = anchoredIndex >= 0 ? anchoredIndex : messages.length - 1;
   const message = messages[index]!;
   if (message.role !== "user") return messages;
   const next = messages.slice();
-  next[index] = { ...message, content: [...message.content, { type: "text", text: suffix }] };
+  next[index] = attached?.get(message) ?? { ...message, content: [...message.content, { type: "text", text: suffix }] };
+  attached?.set(message, next[index]);
   return next;
 }
 

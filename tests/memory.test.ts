@@ -1,4 +1,5 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
+import { rmSync } from "node:fs";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync } from "node:fs";
 import os from "node:os";
@@ -15,6 +16,10 @@ import {
 import { buildSystemPrompt } from "../src/context/systemPrompt.ts";
 import { builtinTools } from "../src/tools/index.ts";
 import type { ToolContext } from "../src/tools/types.ts";
+
+const home = mkdtempSync(path.join(os.tmpdir(), "jys-mem-home-"));
+process.env.HARNESS_HOME = home;
+after(() => rmSync(home, { recursive: true, force: true }));
 
 function ws(): string {
   return mkdtempSync(path.join(os.tmpdir(), "jys-mem-"));
@@ -106,7 +111,14 @@ test("memory tool: add / list / forget through the real tool interface", async (
   const tool = builtinTools().find((t) => t.name === "Memory");
   assert.ok(tool, "Memory tool must be registered");
 
-  const added = await tool.call({ action: "add", text: "commit messages are chinese" }, ctx(root));
+  const approved = async (input: Record<string, string>) => {
+    const context = { ...ctx(root), sandbox: { workspaceRoot: root, mode: "workspace-write" as const },
+      depth: 0, signal: new AbortController().signal };
+    const decision = tool.toolCheck!(input, context);
+    assert.equal(decision?.behavior, "ask");
+    return tool.call(input, { ...context, approvedMemoryRevision: decision?.memoryRevision, checkApproval: () => true });
+  };
+  const added = await approved({ action: "add", text: "commit messages are chinese" });
   assert.ok(!added.isError);
   assert.match(added.content, /remembered/);
 
@@ -116,7 +128,7 @@ test("memory tool: add / list / forget through the real tool interface", async (
   const missing = await tool.call({ action: "add" }, ctx(root));
   assert.equal(missing.isError, true, "missing text must fail loudly");
 
-  const forgotten = await tool.call({ action: "forget", match: "chinese" }, ctx(root));
+  const forgotten = await approved({ action: "forget", match: "chinese" });
   assert.match(forgotten.content, /removed 1/);
   assert.equal(readMemoryEntries(root).length, 0);
 });

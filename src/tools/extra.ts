@@ -1,8 +1,7 @@
 /** Tools added in the product build: jobs, todos, web search/fetch, skills. */
 import { loadSkillBody } from "../core/skills.ts";
 import { WebSearchTool } from "./webSearch.ts";
-import { addMemory, forgetMemory, MAX_MEMORY_CHARS, memoryPath, readMemoryEntries } from "../core/memory.ts";
-import { guardPath } from "../sandbox/paths.ts";
+import { MemoryTool } from "./memory.ts";
 import { fetchReadableText } from "../util/pageText.ts";
 import { formatJob } from "../core/jobs.ts";
 import { bool, num, str, type Tool } from "./types.ts";
@@ -35,14 +34,14 @@ export const JobOutputTool: Tool = {
 
 export const JobKillTool: Tool = {
   name: "JobKill",
-  description: "Stop a running background job.",
+  description: "Stop a running background job or cancel one waiting in the queue.",
   inputSchema: { type: "object", properties: { job_id: { type: "string" } }, required: ["job_id"] },
   isReadOnly: false,
   isConcurrencySafe: () => false,
   async call(input, ctx) {
     if (!ctx.jobs) return { content: "Background jobs are not enabled.", isError: true };
     const id = str(input, "job_id");
-    const ok = ctx.jobs.kill(id);
+    const ok = await ctx.jobs.killAndWait(id);
     return { content: ok ? "killed " + id : "job not running: " + id, isError: !ok };
   },
 };
@@ -58,7 +57,8 @@ export const JobListTool: Tool = {
     const jobs = ctx.jobs.list();
     if (!jobs.length) return { content: "no background jobs" };
     return {
-      content: jobs.map((j) => j.id + "\t" + j.status + "\t" + Math.round((Date.now() - j.startedAt) / 1000) + "s\t" + j.command.slice(0, 80)).join("\n"),
+      content: jobs.map((j) => j.id + "\t" + j.status + (j.waitReason ? " (" + j.waitReason + ")" : "") +
+        "\t" + Math.round((Date.now() - j.startedAt) / 1000) + "s\t" + j.command.slice(0, 80)).join("\n"),
     };
   },
 };
@@ -221,55 +221,7 @@ export const SkillTool: Tool = {
   },
 };
 
-export const MemoryTool: Tool = {
-  name: "Memory",
-  description:
-    "Remember a durable fact about this workspace across sessions (e.g. \"tests run with node --test\", " +
-    "\"the API key lives in .env.local\"). Use action=list to review, action=forget to drop matching entries. " +
-    "Only store what stays true; do not store task progress.",
-  inputSchema: {
-    type: "object",
-    properties: {
-      action: { type: "string", description: "add | list | forget" },
-      text: { type: "string", description: "Fact to remember (action=add)." },
-      match: { type: "string", description: "Substring to delete (action=forget)." },
-    },
-    required: ["action"],
-  },
-  isReadOnly: false,
-  isConcurrencySafe: () => false,
-  // 记忆文件每轮都会拼进系统提示 —— 写它就是"改以后每次会话的行为"，
-  // 所以必须过路径守卫：read-only 沙箱下拒绝，受保护路径上也拒绝。
-  // 没有这道检查时，Memory 在任何模式下都能直接 writeFileSync。
-  toolCheck: (input, ctx) =>
-    str(input, "action", "list") === "list"
-      ? null
-      : guardPath(memoryPath(ctx.workspaceRoot), { access: "write", policy: ctx.sandbox }).decision,
-  async call(input, ctx) {
-    const action = str(input, "action", "list");
-    if (action === "list") {
-      const entries = readMemoryEntries(ctx.workspaceRoot);
-      if (!entries.length) return { content: "no remembered facts yet" };
-      return { content: entries.map((e) => "- " + e.text).join(String.fromCharCode(10)) };
-    }
-    if (action === "forget") {
-      const match = str(input, "match");
-      if (!match) return { content: "action=forget needs match", isError: true };
-      const res = forgetMemory(ctx.workspaceRoot, match);
-      return { content: res.removed ? "removed " + res.removed + " entr(y/ies)" : "nothing matched: " + match, isError: false };
-    }
-    const text = str(input, "text");
-    if (!text) return { content: "action=add needs text", isError: true };
-    const res = addMemory(ctx.workspaceRoot, text);
-    if (!res.ok) return { content: res.error ?? "failed", isError: true };
-    const lines = ["remembered: " + text];
-    if (res.error) lines.push("note: " + res.error);
-    if (res.evicted) lines.push("注意：超出 " + MAX_MEMORY_CHARS + " 字符预算，淘汰了最旧的 " + res.evicted + " 条");
-    return { content: lines.join(String.fromCharCode(10)) };
-  },
-};
-
-
+export { MemoryTool };
 export const extraTools: Tool[] = [
   JobOutputTool,
   JobKillTool,

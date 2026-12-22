@@ -1,0 +1,12 @@
+[
+  {
+    "path": "fee.js",
+    "policy": "费用限定在 0 到 20 之间，区间内原值返回。",
+    "setup": "",
+    "checks": [
+      { "name": "floor", "run": "return String(subject(-2))", "expect": "0" },
+      { "name": "cap", "run": "return String(subject(21))", "expect": "20" },
+      { "name": "interior", "run": "return String(subject(10))", "expect": "10" }
+    ]
+  }
+]

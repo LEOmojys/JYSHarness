@@ -4,7 +4,10 @@
  * Append-only is what makes resume, fork and crash recovery trivial: the file
  * *is* the transcript, and a truncated tail is simply the last valid line.
  */
-import { appendFile, mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { createInterface } from "node:readline";
+import { redactSecrets } from "../util/redact.ts";
+import { lstat, appendFile, mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import type { Message } from "../core/types.ts";
@@ -114,6 +117,59 @@ export class SessionStore {
       }
     }
     return { meta, messages };
+  }
+
+  /** Search only the original, already recorded blocks. A before=0 checkpoint
+   * starts a new transcript (clear/import). Ordinary compactions keep history. */
+  async search(sessionId: string, workspaceRoot: string, query: string, includeTools: boolean, signal: AbortSignal): Promise<string[]> {
+    const term = query.trim().toLowerCase();
+    if (!/^[a-zA-Z0-9_-]+$/.test(sessionId) || term.length < 2 || term.length > 120) return [];
+    const file = this.file(sessionId);
+    const stat = await lstat(file).catch(() => null);
+    if (!stat?.isFile() || stat.size === 0) return [];
+    const hits: string[] = [];
+    const stream = createReadStream(file, { encoding: "utf8", end: stat.size - 1, signal });
+    const lines = createInterface({ input: stream, crlfDelay: Infinity });
+    let verified = false, index = 0;
+    try {
+      for await (const line of lines) {
+        signal.throwIfAborted();
+        if (!line.trim()) continue;
+        let entry: Line;
+        // A malformed line could be a torn reset. Fail closed and never
+        // propagate a JSON parser's fragment of a private transcript.
+        try { entry = JSON.parse(line) as Line; } catch { return []; }
+        if (entry.type === "meta") {
+          if (verified || entry.id !== sessionId || path.resolve(entry.workspaceRoot) !== workspaceRoot) return [];
+          verified = true;
+          continue;
+        }
+        if (!verified) return [];
+        if (entry.type === "compact" && entry.before === 0) {
+          hits.length = 0;
+          index = 0;
+        }
+        const originals = entry.type === "message" ? [entry.message] :
+          entry.type === "compact" && entry.before === 0 ? entry.messages : [];
+        for (const m of originals) {
+          index++;
+          if (m.isMeta) continue;
+          for (const b of m.content) {
+            if (b.type !== "text" && !(includeTools && b.type === "tool_result")) continue;
+            const text = redactSecrets(b.type === "text" ? b.text : b.content);
+            const at = text.toLowerCase().lastIndexOf(term);
+            if (at < 0) continue;
+            const excerpt = text.slice(Math.max(0, at - 120), at + term.length + 160);
+            hits.push("#" + index + " " + (b.type === "text" ? m.role : "tool") + " " + JSON.stringify(excerpt));
+            if (hits.length > 5) hits.shift();
+          }
+        }
+      }
+    } finally {
+      lines.close();
+      stream.destroy();
+    }
+    return hits.reverse();
   }
 
   async list(): Promise<{ id: string; createdAt: string; preview: string }[]> {

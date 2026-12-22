@@ -55,6 +55,11 @@ export function currentBranch(repoRoot: string): string | null {
   return r.status === 0 && name && name !== "HEAD" ? name : null;
 }
 
+export function mergeRevision(repoRoot: string, ref: string): string | null {
+  const result = git(repoRoot, ["rev-parse", "--verify", "--end-of-options", ref + "^{commit}"]);
+  return result.status === 0 ? result.stdout.trim() : null;
+}
+
 /** 工作区是否干净（含未跟踪文件）。 */
 export function isClean(repoRoot: string): { clean: boolean; detail: string } {
   const r = git(repoRoot, ["status", "--porcelain", "--untracked-files=normal"]);
@@ -133,7 +138,7 @@ export function preflightAll(repoRoot: string, into: string, branches: string[])
  * 更要紧的是**标记检查**：`git add` 会把带 `<<<<<<<` 的文件也标记为已解决，
  * 于是冲突标记会被悄悄提交进主干。这里在读回内容后直接拦住。
  */
-function finalizeResolved(repoRoot: string, files: string[]): { ok: true } | { ok: false; error: string } {
+export function finalizeResolved(repoRoot: string, files: string[]): { ok: true } | { ok: false; error: string } {
   const unresolved = git(repoRoot, ["diff", "--name-only", "--diff-filter=U", "-z"]);
   if (unresolved.status !== 0) return { ok: false, error: gitError(unresolved) };
   const pending = new Set(unresolved.stdout.split("\0"));
@@ -159,17 +164,22 @@ function finalizeResolved(repoRoot: string, files: string[]): { ok: true } | { o
   return { ok: true };
 }
 
+interface MergeOptions {
+  noFf?: boolean;
+  message?: string;
+  /** 多步合并只使用预检时记录的提交，避免前一步耗时过长时误合入后续新提交。 */
+  revisions?: ReadonlyMap<string, string>;
+}
+
 /**
  * 依次合并。遇到冲突立即 `git merge --abort` 并停止，返回已合并的部分与冲突信息。
  * 恒返回结构化结果：调用方不需要解析 git 输出。
  */
 export function mergeBranches(
   repoRoot: string,
-  opts: {
+  opts: MergeOptions & {
     into?: string;
     branches: string[];
-    noFf?: boolean;
-    message?: string;
     /** 冲突时交给它解决；不传则冲突即回滚（默认安全行为） */
     resolve?: (ctx: { repoRoot: string; branch: string; files: string[] }) => { ok: boolean; detail?: string };
   },
@@ -197,9 +207,9 @@ export function mergeBranches(
   return state;
 }
 
-type Resolution = { ok: boolean; detail?: string };
+export type Resolution = { ok: boolean; detail?: string; reviewedTree?: string };
 
-function prepareMerge(repoRoot: string, target?: string): MergeOutcome {
+export function prepareMerge(repoRoot: string, target?: string): MergeOutcome {
   const current = currentBranch(repoRoot);
   const into = target ?? current ?? "";
   let error: string | undefined;
@@ -228,7 +238,10 @@ function mergeFailure(repoRoot: string, state: MergeOutcome, error: string): Mer
 function finishMerge(repoRoot: string, state: MergeOutcome, branch: string, files: string[], resolved: Resolution): MergeOutcome | undefined {
   let error = resolved.detail ?? "冲突未解决";
   if (resolved.ok) {
-    const staged = finalizeResolved(repoRoot, files);
+    // Agent 已暂存并审查了特定版本。不能在这里再次 add，把审查后的改动一起提交。
+    const staged = resolved.reviewedTree
+      ? checkReviewedTree(repoRoot, resolved.reviewedTree)
+      : finalizeResolved(repoRoot, files);
     if (staged.ok) {
       const commit = git(repoRoot, ["commit", "--no-verify", "-m", "merge " + branch + "（冲突已解决）"]);
       if (commit.status === 0) return;
@@ -240,18 +253,76 @@ function finishMerge(repoRoot: string, state: MergeOutcome, branch: string, file
   return { ...mergeFailure(repoRoot, state, error), blocked: { branch, files } };
 }
 
+/** 调用者拥有这个临时 checkout。只合入固定提交，冲突沿用正式审查及提交流程。 */
+export async function mergeDetached(
+  dir: string, parent: string, branch: string, revision: string, noFf: boolean,
+  resolve?: () => Promise<Resolution>,
+) {
+  if (currentBranch(dir) || mergeRevision(dir, "HEAD") !== parent) throw new Error("候选工作树起点已变化");
+  const step = mergeStep(dir, revision, { noFf, message: "merge " + branch });
+  if (step.status === "error") throw new Error(step.error);
+  let reviewed: string | undefined;
+  if (step.status === "conflict") {
+    if (!resolve) throw new Error(branch + " 存在冲突：" + step.files.join(", "));
+    const result = await resolve();
+    if (!result.ok || !result.reviewedTree) throw new Error(result.detail ?? "候选未通过审查");
+    if (currentBranch(dir) || mergeRevision(dir, "HEAD") !== parent || mergeRevision(dir, "MERGE_HEAD") !== revision) {
+      throw new Error("解决冲突时合并版本已变化");
+    }
+    const failure = finishMerge(dir, { ok: true, into: parent, merged: [] }, branch, step.files, result);
+    if (failure) throw new Error(failure.error);
+    reviewed = result.reviewedTree;
+  }
+  const tip = mergeRevision(dir, "HEAD");
+  const parents = git(dir, ["show", "-s", "--format=%P", "HEAD"]);
+  const correct = tip === revision ? !noFf && alreadyMerged(dir, revision, parent)
+    : parents.status === 0 && parents.stdout.trim() === parent + " " + revision;
+  if (!tip || currentBranch(dir) || !correct) {
+    throw new Error("候选提交缺少预期的合并历史");
+  }
+  return { tip, reviewed };
+}
+
+export function checkReviewedTree(repoRoot: string, expected: string): { ok: true } | { ok: false; error: string } {
+  const tree = git(repoRoot, ["write-tree"]);
+  if (tree.status !== 0 || tree.stdout.trim() !== expected ||
+      git(repoRoot, ["diff", "--quiet", "--no-ext-diff", "--"]).status !== 0) {
+    return { ok: false, error: "验证或审查期间暂存区或已跟踪文件发生变化，拒绝提交。" };
+  }
+  return { ok: true };
+}
+
+/** 修复从一个已暂存的失败候选开始，只允许重暂存本轮 Agent 实际写过的文件。 */
+export function stageRepair(repoRoot: string, expected: string, edited: string[]) {
+  const tree = git(repoRoot, ["write-tree"]);
+  if (tree.status !== 0 || tree.stdout.trim() !== expected) {
+    return { ok: false as const, error: "修复期间暂存区发生变化，停止合并" };
+  }
+  const staged = finalizeResolved(repoRoot, edited);
+  if (!staged.ok) return staged;
+  const next = git(repoRoot, ["write-tree"]);
+  if (next.status !== 0) return { ok: false as const, error: gitError(next) };
+  if (next.stdout.trim() === expected) return { ok: false as const, error: "自动修复未改变候选内容" };
+  return checkReviewedTree(repoRoot, next.stdout.trim());
+}
+
 // ---------------------------------------------------------------- 异步编排（给 agent 解冲突用）
 
 /** 单步合并：只合一个分支，返回结果而不做编排（同步/异步两种编排共用）。 */
 export function mergeStep(
   repoRoot: string,
   branch: string,
-  opts: { noFf?: boolean; message?: string } = {},
+  opts: MergeOptions = {},
 ): { status: "merged" | "skipped" } | { status: "conflict"; files: string[] } | { status: "error"; error: string } {
-  if (alreadyMerged(repoRoot, currentBranch(repoRoot) ?? "HEAD", branch)) return { status: "skipped" };
+  const revision = opts.revisions?.get(branch);
+  if (opts.revisions && (!revision || mergeRevision(repoRoot, branch) !== revision)) {
+    return { status: "error", error: "分支版本已变化，请重新执行合并：" + branch };
+  }
+  const ref = revision ?? branch;
+  if (alreadyMerged(repoRoot, currentBranch(repoRoot) ?? "HEAD", ref)) return { status: "skipped" };
   const args = ["merge", "--no-edit"];
   if (opts.noFf) args.push("--no-ff");
-  args.push("-m", opts.message ?? "merge " + branch, "--", branch);
+  args.push("-m", opts.message ?? "merge " + branch, "--", ref);
   const r = git(repoRoot, args);
   if (r.status === 0) return { status: "merged" };
   const conflicted = git(repoRoot, ["diff", "-z", "--name-only", "--diff-filter=U"]);
@@ -268,13 +339,12 @@ export function mergeStep(
  */
 export async function mergeBranchesAsync(
   repoRoot: string,
-  opts: {
+  opts: MergeOptions & {
     into?: string;
     branches: string[];
-    noFf?: boolean;
     /** 与同步版同名（推荐）。历史上这里叫 resolver，两个都接受。 */
-    resolve?: (ctx: { repoRoot: string; branch: string; files: string[] }) => Promise<{ ok: boolean; detail?: string }>;
-    resolver?: (ctx: { repoRoot: string; branch: string; files: string[] }) => Promise<{ ok: boolean; detail?: string }>;
+    resolve?: (ctx: { repoRoot: string; branch: string; files: string[] }) => Promise<Resolution>;
+    resolver?: (ctx: { repoRoot: string; branch: string; files: string[] }) => Promise<Resolution>;
   },
 ): Promise<MergeOutcome> {
   const resolveFn = opts.resolve ?? opts.resolver;
@@ -283,7 +353,7 @@ export async function mergeBranchesAsync(
   if (state.error) return state;
   for (const branch of opts.branches) {
     if (!branch || branch === state.into) continue;
-    const step = mergeStep(repoRoot, branch, { noFf: opts.noFf });
+    const step = mergeStep(repoRoot, branch, opts);
     if (step.status === "skipped") continue;
     if (step.status === "error") return mergeFailure(repoRoot, state, step.error);
     if (step.status === "conflict") {

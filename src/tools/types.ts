@@ -1,4 +1,4 @@
-import type { JSONSchema, ToolSpec } from "../providers/types.ts";
+import type { JSONSchema } from "../providers/types.ts";
 import type { PermissionDecision } from "../permissions/engine.ts";
 import type { SandboxPolicy } from "../sandbox/paths.ts";
 import type { Logger } from "../util/log.ts";
@@ -12,9 +12,13 @@ export interface ToolResult {
 }
 
 export interface ToolContext {
+  /** Page text before returning so the loop need not prune a gap in the middle. */
+  resultBudget?: number;
   workspaceRoot: string;
   cwd: string;
   sandbox: SandboxPolicy;
+  /** Recursive searches must check individual files as well as the requested root. */
+  readRules?: import("../permissions/rules.ts").RuleSet;
   signal: AbortSignal;
   logger: Logger;
   /** Nesting depth for sub-agents; 0 at the top level. */
@@ -28,6 +32,9 @@ export interface ToolContext {
   agentTypes?: import("../core/agents.ts").AgentType[];
   onProgress?: (chunk: string) => void;
   jobs?: import("../core/jobs.ts").JobManager;
+  /** A background job may have to wait for capacity after the initial gate. */
+  checkApproval?: () => boolean;
+  approvedMemoryRevision?: string;
   todos?: import("../core/todos.ts").TodoStore;
   skills?: import("../core/skills.ts").SkillMeta[];
   checkpoints?: import("../core/checkpoints.ts").CheckpointStore;

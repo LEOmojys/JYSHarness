@@ -12,11 +12,11 @@ import { spawn } from "node:child_process";
 import { mcpToolsFor } from "../src/mcp/tools.ts";
 import { discoverSkills } from "../src/core/skills.ts";
 import { JobManager } from "../src/core/jobs.ts";
+import { BackgroundPool } from "../src/core/backgroundPool.ts";
 import { startServer } from "../src/server/app.ts";
 import type { ToolContext } from "../src/tools/types.ts";
 
 const logger = new Logger("error");
-const FIXTURE = path.resolve("tests/fixtures/mcp-echo.mjs");
 
 async function tempWorkspace(): Promise<string> {
   return mkdtemp(path.join(os.tmpdir(), "mh-feat-"));
@@ -152,11 +152,13 @@ test("jobs: background command runs, reports output and can be killed", async ()
   assert.equal(jobs.kill(long.id), true);
   assert.equal(jobs.get(long.id)!.status, "killed");
   assert.equal(jobs.list().length, 2);
+  await jobs.killAll();
+  assert.equal(jobs.busy, false);
 });
 
 test("jobs: an all-running burst converges after killAll and output stays capped", async (t) => {
   const root = await tempWorkspace();
-  const jobs = new JobManager();
+  const jobs = new JobManager(new BackgroundPool({ HARNESS_MAX_SESSION_JOBS: "33", HARNESS_MAX_BACKGROUND_JOBS: "33" }));
   t.after(() => jobs.killAll());
   for (let i = 0; i < 33; i++) {
     jobs.start("node -e \"setInterval(()=>{}, 1000)\"", {
@@ -165,8 +167,13 @@ test("jobs: an all-running burst converges after killAll and output stays capped
     });
   }
   assert.equal(jobs.list().length, 33, "运行中的任务不能被淘汰");
-  jobs.killAll();
+  assert.ok(jobs.list().every(j => j.status === "running"));
+  assert.equal(jobs.busy, true);
+  const drained = jobs.killAll();
   assert.ok(jobs.list().length <= 32, "终止后应淘汰已结束任务");
+  assert.equal(jobs.busy, true, "结束记录已淘汰，仍需等待进程关闭和授权回收");
+  await drained;
+  assert.equal(jobs.busy, false);
 
   const noisy = jobs.start("node -e \"for(let i=0;i<400;i++)process.stdout.write('x'.repeat(10000))\"", {
     cwd: root,
@@ -180,7 +187,6 @@ test("jobs: an all-running burst converges after killAll and output stays capped
 
 test("jobs: Bash run_in_background returns a job id and JobOutput reads it", async () => {
   const root = await tempWorkspace();
-  const jobs = new JobManager();
   const session = await makeSession(root, [
     { text: "starting", toolCalls: [{ name: "Bash", input: { command: "node -e \"console.log(1+1)\"", run_in_background: true } }] },
     { text: "reading", toolCalls: [{ name: "JobOutput", input: { job_id: "job_1", wait_ms: 10000 } }] },
@@ -191,7 +197,7 @@ test("jobs: Bash run_in_background returns a job id and JobOutput reads it", asy
   assert.match(ends[0].result.content, /started job_1/);
   assert.match(ends[1].result.content, /status=done/);
   assert.match(ends[1].result.content, /2/);
-  jobs.killAll();
+  await session.jobs.killAll();
 });
 
 /* ---------------- checkpoints / undo ---------------- */
@@ -398,7 +404,7 @@ test("sandbox: child environment is scrubbed of credentials", async () => {
   assert.equal(full.ANTHROPIC_API_KEY, undefined);
 
   const backend = detectBackend();
-  assert.ok(["bwrap", "sandbox-exec", "win-lowil", "none"].includes(backend.kind), backend.kind);
+  assert.ok(["bwrap", "sandbox-exec", "win-restricted", "none"].includes(backend.kind), backend.kind);
   assert.match(backend.note, /\S/);
 
   const plan = buildSpawnPlan("echo hi", {

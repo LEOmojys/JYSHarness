@@ -10,6 +10,7 @@ import { MockProvider } from "../src/providers/mock.ts";
 import { emptyRuleSet } from "../src/permissions/rules.ts";
 import { Logger } from "../src/util/log.ts";
 import { startServer } from "../src/server/app.ts";
+import { branchRequirements } from "../src/core/worktreeRequirements.ts";
 import { createWorktree, listWorktrees, removeWorktree, repositoryRoot, validateWorktreeName } from "../src/core/worktrees.ts";
 
 const logger = new Logger("error");
@@ -95,6 +96,37 @@ test("worktree: the main worktree cannot be removed", async () => {
   assert.match(res.ok ? "" : res.error, /主工作树/);
 });
 
+test("server: forced removal refuses both queued and active worktrees", async t => {
+  const repo = await makeRepo();
+  const session = makeSession(repo);
+  await session.init();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  t.mock.method(Session.prototype, "send", async function* () { await gate; });
+  const server = await startServer({
+    session, makeSession: async root => makeSession(root ?? repo), logger, port: 0,
+    providerId: "mock", maxConcurrentTurns: 1,
+  });
+  t.after(async () => { release(); await server.close(); });
+  const post = (route: string, body: object) => fetch(server.url + "api/" + route, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  const create = async (name: string) => (await post("worktrees", { action: "create", name })).json();
+  const a = await create("busy");
+  const b = await create("queued");
+  for (const tree of [a, b]) {
+    const msg = await post("message", { session: tree.state.sessionId, text: "start" });
+    assert.equal((await msg.json()).queued, tree === b);
+    const refused = await post("worktrees", { action: "remove", path: tree.path, force: true });
+    assert.equal(refused.status, 409);
+    assert.ok(existsSync(tree.path));
+  }
+  await post("cancel", { session: b.state.sessionId });
+  const removed = await post("worktrees", { action: "remove", path: b.path });
+  assert.equal(removed.status, 200);
+  assert.equal(existsSync(b.path), false);
+});
+
 test("server: worktree endpoints create an isolated session", async () => {
   const repo = await makeRepo();
   const session = makeSession(repo);
@@ -119,10 +151,11 @@ test("server: worktree endpoints create an isolated session", async () => {
       await fetch(server.url + "api/worktrees", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action: "create", name: "task-b" }),
+        body: JSON.stringify({ action: "create", name: "task-b", requirements: ["保留历史行为"] }),
       })
     ).json();
     assert.equal(created.ok, true, created.error);
+    assert.deepEqual(branchRequirements(repo, "jys/task-b", git(repo, ["rev-parse", "jys/task-b"]).trim()), ["保留历史行为"]);
     assert.ok(created.state, "state returned");
     assert.equal(real(created.state.workspace), real(created.path));
     assert.equal(created.state.messages.length, 0, "fresh session in the new worktree");
@@ -134,6 +167,12 @@ test("server: worktree endpoints create an isolated session", async () => {
       body: JSON.stringify({ action: "create", name: "bad name" }),
     });
     assert.equal(bad.status, 400);
+    const invalid = await fetch(server.url + "api/worktrees", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "create", name: "not-created", requirements: [123] }),
+    });
+    assert.equal(invalid.status, 400);
+    assert.equal(existsSync(path.join(repo, ".harness/worktrees/not-created")), false);
 
     await writeFile(path.join(created.path, "unsaved.txt"), "keep");
     const refused = await fetch(server.url + "api/worktrees", {

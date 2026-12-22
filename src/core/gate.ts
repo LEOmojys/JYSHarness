@@ -5,8 +5,10 @@
  * 两者混在一起时，改权限逻辑要在一千行的循环里翻找，改循环又要小心别碰权限。
  */
 import { runHooks } from "../hooks/hooks.ts";
-import { decidePermission, type PermissionDecision } from "../permissions/engine.ts";
-import { describeSandbox } from "../sandbox/paths.ts";
+import { ordinaryPrompt, decidePermission, type PermissionDecision } from "../permissions/engine.ts";
+import path from "node:path";
+import { realResolve } from "../sandbox/paths.ts";
+import { grantKey } from "../permissions/approvals.ts";
 import { validateAgainstSchema } from "../tools/types.ts";
 import type { PreparedCall } from "../tools/registry.ts";
 import type { ToolResult } from "../tools/types.ts";
@@ -23,6 +25,9 @@ export async function gateCall(
   params: QueryParams,
 ): Promise<ToolResultBlock | null> {
   const { request } = call;
+  const origin = params.toolContext.depth > 0 ? "subagent" : "main";
+  const audit = (behavior: PermissionDecision["behavior"], reason: string) =>
+    params.approvals?.record({ tool: request.name, origin, behavior, reason });
   if (call.errorResult || call.validationError) {
     const content = call.errorResult?.content ?? "<tool_use_error>" + call.validationError + "</tool_use_error>";
     return { type: "tool_result", tool_use_id: request.id, content, is_error: true };
@@ -50,6 +55,7 @@ export async function gateCall(
     };
   }
   if (pre.decision === "deny") {
+    audit("deny", "hook_deny");
     return {
       type: "tool_result",
       tool_use_id: request.id,
@@ -74,46 +80,88 @@ export async function gateCall(
       };
     }
     request.input = next;
+    call.concurrencySafe = tool.isConcurrencySafe(next);
   }
 
-  // Layers 2/4/5: declarative rules, tool checks, mode policy.
-  const decision = decidePermission(
+  const cwd = params.toolContext.cwd;
+  const paths = () => {
+    const raw = request.name === "Glob" ? request.input.path || cwd
+      : request.name === "Grep" ? request.input.path || params.permission.workspaceRoot
+      : request.input.file_path || request.input.path;
+    if (typeof raw !== "string" || !raw) return undefined;
+    const requested = path.resolve(cwd, raw);
+    return { requested, resolved: realResolve(requested), realRoot: realResolve(params.permission.workspaceRoot) };
+  };
+  const target = paths();
+  const evaluate = () => decidePermission(
     {
       toolName: request.name,
       input: request.input,
       isReadOnly: tool.isReadOnly,
       isDestructive: tool.isDestructive,
+      hookAsk: pre.decision === "ask" ? pre.reason || "执行前钩子要求确认。" : undefined,
+      paths: target,
       toolCheck: tool.toolCheck ? (input) => tool.toolCheck!(input, params.toolContext) : undefined,
     },
     params.permission,
   );
 
-  let final: PermissionDecision = decision;
-  if (decision.behavior === "ask") {
-    const outcome = await params.approve({
-      toolName: request.name,
-      input: request.input,
-      decision,
-      origin: params.toolContext.depth > 0 ? "subagent" : undefined,
-    });
-    if (params.signal.aborted) {
-      return {
-        type: "tool_result",
-        tool_use_id: request.id,
-        content: "<tool_use_error>Tool call cancelled while awaiting approval.</tool_use_error>",
-        is_error: true,
-      };
-    }
-    if (outcome === "always") {
-      params.onAlwaysAllow?.(request.name, request.input);
-      final = { behavior: "allow", reason: "rule_allow", message: "approved by user (always)" };
-    } else if (outcome === "allow") {
-      final = { behavior: "allow", reason: "rule_allow", message: "approved by user" };
+  const decision = evaluate();
+  const key = grantKey(cwd, request.name, request.input, target?.resolved);
+  const unchanged = () => params.approvals?.current() !== false &&
+    key === grantKey(cwd, request.name, request.input, paths()?.resolved);
+  // A decision may wait on a user, another tool in this batch or both.
+  call.checkApproval = () => {
+    if (!unchanged()) return false;
+    const now = evaluate();
+    return now.behavior !== "deny" && now.behavior === decision.behavior &&
+      now.reason === decision.reason && now.message === decision.message &&
+      now.memoryRevision === decision.memoryRevision;
+  };
+
+  let final = decision;
+  let reason: string = decision.reason;
+  if (params.approvals?.current() === false) {
+    final = { behavior: "deny", reason: "tool_check_deny", message: "权限已更新，请重新发起任务。" };
+    reason = "permission_changed";
+  } else if (decision.behavior === "ask") {
+    const reusable = !!params.approvals && origin === "main" &&
+      ordinaryPrompt(decision) &&
+      ["Bash", "PowerShell", "Write", "Edit", "NotebookEdit"].includes(request.name);
+    const grant = reusable && params.approvals?.lookup(key);
+    if (grant) {
+      final = { ...decision, behavior: "allow" };
+      reason = grant + "_grant";
     } else {
-      final = { behavior: "deny", reason: "rule_deny", message: "rejected by user" };
+      audit("ask", decision.reason);
+      const outcome = await params.approve({
+        toolName: request.name, input: request.input, decision: { ...decision, canRemember: reusable },
+        origin: origin === "subagent" ? "subagent" : undefined,
+      });
+      if (params.signal.aborted) {
+        audit("deny", "approval_cancelled");
+        return { type: "tool_result", tool_use_id: request.id, is_error: true,
+          content: "<tool_use_error>Tool call cancelled during approval.</tool_use_error>" };
+      }
+      if (!call.checkApproval()) {
+        audit("deny", "approval_expired");
+        return { type: "tool_result", tool_use_id: request.id, is_error: true,
+          content: "<tool_use_error>权限或目标已变化，审批已失效，请重新发起任务。</tool_use_error>" };
+      }
+      if (outcome === "allow" || outcome === "task" || outcome === "always") {
+        const scope = reusable && outcome !== "allow" ? (outcome === "task" ? "task" : "session") : "once";
+        if (scope !== "once") params.approvals?.remember(scope, key);
+        if (scope === "session") params.onAlwaysAllow?.(request.name, request.input);
+        final = { ...decision, behavior: "allow" };
+        if (request.name === "Memory") call.approvedMemoryRevision = decision.memoryRevision;
+        reason = "approved_" + scope;
+      } else {
+        final = { behavior: "deny", reason: "rule_deny", message: "rejected by user" };
+        reason = "approval_denied";
+      }
     }
   }
-
+  audit(final.behavior, reason);
   if (final.behavior === "deny") {
     return {
       type: "tool_result",

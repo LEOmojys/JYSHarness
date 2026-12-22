@@ -3,18 +3,18 @@
  *   user (~/.jysharness/settings.json)
  *   -> project (.jysharness/settings.json)
  *   -> local   (.jysharness/settings.local.json, gitignored)
- *   -> CLI flags
+ *   -> CLI flags -> managed permission settings
  * Permission rules accumulate with their source attached, so the UI can say
  * *which* layer decided.
  */
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import type { PermissionMode } from "../permissions/engine.ts";
+import { isSandboxMode, type SandboxMode } from "../sandbox/paths.ts";
+import { isApprovalPolicy, isPermissionMode, type ApprovalPolicy, type PermissionMode } from "../permissions/engine.ts";
 import { addRules, emptyRuleSet, parseRule, type RuleSet, type RuleSource } from "../permissions/rules.ts";
-import type { SandboxMode } from "../sandbox/paths.ts";
 import type { CompactionConfig } from "../context/compaction.ts";
 import { validateHooks, type HookDefinition, type HookEvent } from "../hooks/hooks.ts";
-import { CONFIG_DIR, LEGACY_CONFIG_DIR, configHome } from "./configStore.ts";
+import { CONFIG_DIR, LEGACY_CONFIG_DIR, configHome, managedSettingsPath, windowKey, windowOverrides, PROVIDER_DEFAULTS, type ProviderName, validateBudgetSettings } from "./configStore.ts";
 
 /**
  * 推理强度（定义在 configStore，UI 与持久化共用同一套取值）。
@@ -24,16 +24,19 @@ export type { ReasoningEffort } from "./configStore.ts";
 import type { ReasoningEffort } from "./configStore.ts";
 
 export interface HarnessSettings {
-  provider?: "openai" | "anthropic" | "mock";
+  provider?: ProviderName;
   model?: string;
   apiKeyEnv?: string;
   baseUrl?: string;
   permissionMode?: PermissionMode;
+  approvalPolicy?: ApprovalPolicy;
+  autoApproveEdits?: boolean;
   sandboxMode?: SandboxMode;
   maxTurns?: number;
   maxTokens?: number;
   /** Model context window; 0/undefined = infer from the model name. */
   contextWindow?: number;
+  contextWindows?: Record<string, number>;
   temperature?: number;
   /** 推理强度；留空 = 端点默认（实测偏长）。常用 low / high / max。 */
   reasoningEffort?: ReasoningEffort;
@@ -56,8 +59,12 @@ export interface HarnessSettings {
   >;
 }
 
+const policyFields = ["permissionMode", "sandboxMode", "approvalPolicy", "autoApproveEdits"] as const;
+export type ManagedPermissions = Pick<HarnessSettings, typeof policyFields[number]>;
+
 export interface LoadedSettings {
   settings: HarnessSettings;
+  managedPermissions: ManagedPermissions;
   rules: RuleSet;
   sources: string[];
   /** 配置里的问题（例如写错的 hook）：加载时就告诉用户，而不是运行时炸。 */
@@ -88,11 +95,32 @@ export function loadSettings(workspaceRoot: string, cliOverrides: HarnessSetting
   const rules = emptyRuleSet();
   const sources: string[] = [];
   let merged: HarnessSettings = {};
+  const layers: HarnessSettings[] = [];
+
+  function collectRules(settings: HarnessSettings, source: RuleSource): void {
+    const incoming = settings.permissions;
+    if (incoming === undefined) return;
+    if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) {
+      throw new Error(source + " permissions must be an object");
+    }
+    for (const behavior of ["allow", "deny", "ask"] as const) {
+      const entries = incoming[behavior];
+      if (entries === undefined) continue;
+      if (!Array.isArray(entries)) throw new Error(source + " permissions." + behavior + " must be an array");
+      for (const [index, value] of entries.entries()) {
+        const rule = typeof value === "string" ? parseRule(value, behavior, source) : null;
+        if (!rule) throw new Error("Invalid " + source + " permissions." + behavior + "[" + index + "]");
+        addRules(rules, [rule]);
+      }
+    }
+  }
 
   for (const { abs, source } of settingsPaths(workspaceRoot)) {
     const s = readJson(abs);
     if (!s) continue;
+    layers.push(s);
     sources.push(abs);
+    collectRules(s, source);
     merged = {
       ...merged,
       ...s,
@@ -103,31 +131,44 @@ export function loadSettings(workspaceRoot: string, cliOverrides: HarnessSetting
       },
       hooks: mergeHooks(merged.hooks, s.hooks),
     };
-    for (const behavior of ["allow", "deny", "ask"] as const) {
-      for (const text of s.permissions?.[behavior] ?? []) {
-        const rule = parseRule(text, behavior, source);
-        if (rule) addRules(rules, [rule]);
-      }
-    }
   }
 
-  const final: HarnessSettings = { ...merged, ...cliOverrides };
-  // CLI overrides are highest priority: "-" prefixed entries cannot remove
-  // rules, but they are appended last so they win ties within a behaviour.
-  for (const behavior of ["allow", "deny", "ask"] as const) {
-    for (const text of cliOverrides.permissions?.[behavior] ?? []) {
-      const rule = parseRule(text, behavior, "cli");
-      if (rule) addRules(rules, [rule]);
+  collectRules(cliOverrides, "cli");
+  if (cliOverrides.permissions) sources.push("<cli>");
+  // Keep the runtime in sync with the settings panel. A project file cannot
+  // mark itself managed. Read only permission fields and rules from this layer.
+  const policyPath = managedSettingsPath();
+  const policy = readJson(policyPath);
+  const managedPermissions: ManagedPermissions = {};
+  if (policy) {
+    sources.push(policyPath);
+    collectRules(policy, "policy");
+    for (const key of policyFields) {
+      if (Object.hasOwn(policy, key)) Object.assign(managedPermissions, { [key]: policy[key] });
     }
   }
-  if (cliOverrides.permissions) sources.push("<cli>");
+  const final: HarnessSettings = { ...merged, ...cliOverrides, ...managedPermissions };
+  delete (final as { contextBudget?: unknown }).contextBudget;
+  const budgetError = validateBudgetSettings(final);
+  if (budgetError) throw new Error(budgetError);
+  const provider = final.provider ?? "anthropic";
+  const model = final.model || process.env.HARNESS_MODEL || PROVIDER_DEFAULTS[provider]?.model || "";
+  const pins = windowOverrides([...layers, cliOverrides]);
+  if (Object.keys(pins).length) {
+    final.contextWindows = pins;
+    final.contextWindow = pins[windowKey(provider, model)] ?? 0;
+  }
+  if (final.permissionMode !== undefined && !isPermissionMode(final.permissionMode)) throw new Error("Invalid permissionMode");
+  if (final.sandboxMode !== undefined && !isSandboxMode(final.sandboxMode)) throw new Error("Invalid sandboxMode");
+  if (final.approvalPolicy !== undefined && !isApprovalPolicy(final.approvalPolicy)) throw new Error("Invalid approvalPolicy");
+  if (final.autoApproveEdits !== undefined && typeof final.autoApproveEdits !== "boolean") throw new Error("Invalid autoApproveEdits");
 
   // 钩子是数据驱动的扩展点：配置写错必须在这里暴露，而不是等第一次工具调用才炸。
   const validated = validateHooks(final.hooks);
   final.hooks = validated.hooks;
   const warnings = validated.problems.map((msg) => "hooks:" + msg);
 
-  return { settings: final, rules, sources, warnings };
+  return { settings: final, managedPermissions, rules, sources, warnings };
 }
 
 function mergeHooks(

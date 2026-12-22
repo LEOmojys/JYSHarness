@@ -1,3 +1,4 @@
+import { diagnostics } from "../util/excerpts.ts";
 /**
  * 工具调度的分组规则与结果反馈（从 query.ts 抽出，控制单文件规模）。
  *
@@ -225,17 +226,15 @@ export async function recordObservation(state: ObservationState, call: PreparedC
   else state.readFiles.delete(abs);
 }
 
-const PRUNE_BUDGET = 20_000;
+export const PRUNE_BUDGET = 20_000;
 
-/**
- * 超长工具结果只保留头尾：中段对"下一步动作"几乎没有信息量，却会随每一轮
- * 重新发送、按轮次重复计费。保留尾部的意义是错误栈与汇总通常在最后。
- */
+/** Keep middle diagnostics even when a long result needs a shorter model view. */
 export function pruneResult(content: string): string {
   if (content.length <= PRUNE_BUDGET) return content;
   const head = Math.floor(PRUNE_BUDGET * 0.6);
-  const tail = PRUNE_BUDGET - head;
+  const middle = diagnostics(content.slice(head, -(PRUNE_BUDGET - head - 800)), 800);
+  const tail = PRUNE_BUDGET - head - middle.length;
   const omitted = content.length - PRUNE_BUDGET;
   const marker = "\n\n[... middle pruned: " + omitted + " chars ...]\n\n";
-  return content.slice(0, head) + marker + content.slice(-tail);
+  return content.slice(0, head) + marker + middle + content.slice(-tail);
 }

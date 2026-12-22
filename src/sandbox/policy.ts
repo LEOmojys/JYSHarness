@@ -3,15 +3,14 @@
  * agent*; this module stops *the child process*: it scrubs credentials from the
  * environment and wraps the command in an OS sandbox when one is available.
  *
- * Backends are detected, never required: bwrap (Linux), sandbox-exec (macOS).
- * Windows has no dependency-free equivalent — that limit is reported, not hidden.
+ * Windows sandbox modes fail closed if the restricted launcher is unavailable.
  */
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 import type { SandboxPolicy, SandboxMode } from "./paths.ts";
-import { ensureWinSandbox, protectSensitivePaths, sandboxTemp, setWorkspaceIntegrity } from "./win.ts";
+import { ensureWinSandbox } from "./win.ts";
 
-export type BackendKind = "bwrap" | "sandbox-exec" | "win-lowil" | "none";
+export type BackendKind = "bwrap" | "sandbox-exec" | "win-restricted" | "none";
 
 export interface SandboxBackend {
   kind: BackendKind;
@@ -77,14 +76,14 @@ export function detectBackend(): SandboxBackend {
     const win = ensureWinSandbox();
     cached = win.ok
       ? {
-          kind: "win-lowil",
+          kind: "win-restricted",
           command: win.helper!,
-          note: "low integrity token (write containment) + Job Object (memory/process caps)",
+          note: win.note,
         }
       : {
           kind: "none",
           command: "",
-          note: "Windows sandbox unavailable (" + win.note + "); enforcement is path/command level only",
+          note: "Windows sandbox unavailable (" + win.note + "); sandboxed commands disabled",
         };
     return cached;
   }
@@ -101,6 +100,7 @@ export interface SpawnPlan {
   args: string[];
   env: Record<string, string>;
   backend: SandboxBackend;
+  leaseRoot?: string;
 }
 
 /**
@@ -120,21 +120,16 @@ export function buildSpawnPlan(
   const env = scrubEnv({ ...process.env, ...(opts.env ?? {}), HARNESS_SANDBOX: opts.policy.mode }, opts.policy.mode);
   const shellArgs = [...opts.shell.args, command];
 
+  if (process.platform === "win32" && backend.kind === "none" && opts.policy.mode !== "danger-full-access") {
+    throw new Error(backend.note);
+  }
   if (opts.policy.mode === "danger-full-access" || backend.kind === "none") {
     return { command: opts.shell.cmd, args: shellArgs, env, backend };
   }
 
-  if (backend.kind === "win-lowil") {
-    // Low integrity is what enforces the write boundary. The workspace itself is
-    // lowered only in workspace-write mode, so read-only复原后 sandboxed writes
-    // to the workspace are denied by the kernel too.
-    const writable = opts.policy.mode === "workspace-write";
-    setWorkspaceIntegrity(opts.policy.workspaceRoot, writable);
-    // 降完整性是递归的，会把关键路径一起降下去。降完必须把它们抬回来，
-    // 否则一条 shell 命令就能改 settings / skills / 转录 —— 沙箱里"能写工作区"
-    // 不等于"什么都能写"。
-    if (writable) protectSensitivePaths(opts.policy.workspaceRoot);
-    const tmp = sandboxTemp(opts.policy.workspaceRoot);
+  if (backend.kind === "win-restricted") {
+    const root = realpathSync.native(opts.policy.workspaceRoot);
+    const tmp = path.join(root, ".harness", "tmp");
     const memMb = Number(process.env.HARNESS_SANDBOX_MEMORY_MB ?? 4096);
     const procs = Number(process.env.HARNESS_SANDBOX_MAX_PROCS ?? 128);
     const args = [
@@ -144,7 +139,9 @@ export function buildSpawnPlan(
       String(Number.isFinite(procs) && procs > 0 ? procs : 128),
       "--cwd",
       opts.cwd,
-      "--low-integrity",
+      "--workspace", root,
+      "--mode", opts.policy.mode,
+      "--parent", String(process.pid),
       "--",
       opts.shell.cmd,
       ...shellArgs,
@@ -154,9 +151,9 @@ export function buildSpawnPlan(
     // npm 的 cache 默认在 %LOCALAPPDATA%\npm-cache，那个路径在工作区之外。
     // 实测：npm install 报 "EPERM ... AppData\Local\npm-cache"。
     const npmCache = path.join(tmp, "npm-cache");
-    const pnpmCache = path.join(tmp, "pnpm-store");
     return {
       command: backend.command,
+      leaseRoot: root,
       args,
       env: {
         ...env,
@@ -164,7 +161,6 @@ export function buildSpawnPlan(
         TMP: tmp,
         // npm / pnpm
         npm_config_cache: npmCache,
-        npm_config_tmp: tmp,
         npm_config_prefix: path.join(tmp, "npm-prefix"),
         XDG_CACHE_HOME: path.join(tmp, "xdg-cache"),
         // pip / uv / go / cargo 的缓存也挪进来
@@ -195,12 +191,15 @@ export function buildSpawnPlan(
     };
   }
 
-  // macOS: deny writes outside the workspace, keep everything else.
+  // Apply the write restriction in both modes. Only workspace-write adds
+  // the workspace as a writable subtree. Quote paths as profile literals.
   const profile = [
     "(version 1)",
     "(allow default)",
-    ...(opts.policy.mode === "workspace-write" ? [] : ["(deny file-write*)"]),
-    '(allow file-write* (subpath "' + opts.policy.workspaceRoot + '"))',
+    "(deny file-write*)",
+    ...(opts.policy.mode === "workspace-write"
+      ? ["(allow file-write* (subpath " + JSON.stringify(opts.policy.workspaceRoot) + "))"]
+      : []),
     '(allow file-write* (subpath "/tmp"))',
   ].join("\n");
   return {
@@ -210,5 +209,3 @@ export function buildSpawnPlan(
     backend,
   };
 }
-
-

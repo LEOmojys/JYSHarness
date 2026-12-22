@@ -6,8 +6,13 @@ import { realpathSync } from "node:fs";
 import path from "node:path";
 import type { PermissionDecision } from "../permissions/engine.ts";
 import { detectBackend } from "./policy.ts";
+import { protectedRead } from "./readPolicy.ts";
 
-export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
+export const SANDBOX_MODES = ["read-only", "workspace-write", "danger-full-access"] as const;
+export type SandboxMode = typeof SANDBOX_MODES[number];
+export function isSandboxMode(value: unknown): value is SandboxMode {
+  return SANDBOX_MODES.some(mode => mode === value);
+}
 
 export interface SandboxPolicy {
   mode: SandboxMode;
@@ -92,9 +97,11 @@ function nonCanonicalWindowsPath(raw: string): string | null {
 }
 
 function touchesList(root: string, target: string, list: string[]): string | null {
-  const rel = path.relative(root, target).split(path.sep).join("/");
+  const comparable = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+  const rel = comparable(path.relative(root, target).split(path.sep).join("/"));
   for (const p of list) {
-    if (rel === p || rel.startsWith(p + "/")) return p;
+    const candidate = comparable(p);
+    if (rel === candidate || rel.startsWith(candidate + "/")) return p;
   }
   return null;
 }
@@ -117,10 +124,6 @@ export function guardPath(
   // would make every containment check fail.
   const workspaceRoot = realResolve(opts.policy.workspaceRoot);
 
-  if (mode === "danger-full-access") {
-    return { decision: null, resolved };
-  }
-
   const nonCanonical = nonCanonicalWindowsPath(raw);
   if (nonCanonical) {
     return {
@@ -134,12 +137,15 @@ export function guardPath(
   }
 
   const inside = isInside(workspaceRoot, resolved);
+  const sensitivity = protectedRead(path.resolve(raw), resolved);
+  // Edit and Write can also expose prior contents through snippets and diffs.
+  if (sensitivity?.behavior === "deny") return { decision: sensitivity, resolved };
+  if (mode === "danger-full-access" && opts.access === "write") return { decision: null, resolved };
 
   // 别的任务的 git worktree 就在 .harness/worktrees/ 下面，物理上"在工作区内"，
   // 但它是另一个任务的独立沙箱。这里显式挡住，避免 Agent 顺手改掉另一个任务的文件。
-  if (inside) {
-    const rel = path.relative(workspaceRoot, resolved).split(path.sep).join("/");
-    if (rel === ".harness/worktrees" || rel.startsWith(".harness/worktrees/")) {
+  if (inside && mode !== "danger-full-access") {
+    if (touchesList(workspaceRoot, resolved, [".harness/worktrees"])) {
       return {
         decision: {
           behavior: "deny",
@@ -171,17 +177,17 @@ export function guardPath(
         resolved,
       };
     }
-    // 读取工作区外仍然只是"问一下"：读的风险远小于写，没必要一刀切
     return {
       decision: {
         behavior: "ask",
-        reason: "tool_check_ask",
-        message: "Path is outside the workspace (" + workspaceRoot + ").",
+        reason: "external_read",
+        message: "读取工作区外的文件需要单次确认，内容可能发送给模型。",
       },
       resolved,
     };
   }
 
+  if (opts.access === "read" && sensitivity) return { decision: sensitivity, resolved };
   if (opts.access === "write") {
     if (mode === "read-only") {
       return {
@@ -226,7 +232,7 @@ export function describeSandbox(p: SandboxPolicy): string {
 
 export interface SandboxEnforcement {
   mode: SandboxMode;
-  /** 实际可用的后端：win-lowil / bwrap / sandbox-exec / none */
+  /** 实际可用的后端：win-restricted / bwrap / sandbox-exec / none */
   backend: string;
   /** 是否有内核级强制。false 时只剩路径与规则检查。 */
   enforced: boolean;
@@ -242,7 +248,7 @@ export interface SandboxEnforcement {
  */
 export function sandboxEnforcement(mode: SandboxMode): SandboxEnforcement {
   if (mode === "danger-full-access") {
-    return { mode, backend: "none", enforced: false, note: "danger-full-access：已主动关闭 OS 沙箱，仅保留路径与规则检查" };
+    return { mode, backend: "none", enforced: false, note: "danger-full-access：系统沙箱关闭，仍检查分级读取、凭据保护和权限规则" };
   }
   const backend = detectBackend();
   const enforced = backend.kind !== "none";
@@ -250,17 +256,17 @@ export function sandboxEnforcement(mode: SandboxMode): SandboxEnforcement {
     mode,
     backend: backend.kind,
     enforced,
-    note: enforced ? backend.note : "OS 沙箱不可用，只剩路径/命令检查（" + backend.note + "）",
+    note: enforced || process.platform === "win32" ? backend.note : "OS 沙箱不可用，只剩路径/命令检查（" + backend.note + "）",
   };
 }
 
 /** Human-readable backend line for the banner (real enforcement, not intent). */
 export function describeSandboxBackend(mode: SandboxMode): string {
-  if (mode === "danger-full-access") return "OS 沙箱：关闭（danger-full-access，仅路径/规则检查）";
+  if (mode === "danger-full-access") return "OS 沙箱：关闭（danger-full-access，仍检查分级读取、凭据保护和权限规则）";
   const backend = detectBackend();
   const label =
-    backend.kind === "win-lowil"
-      ? "低完整性令牌 + Job Object（内核强制）"
+    backend.kind === "win-restricted"
+      ? "写受限令牌 + Job Object（内核强制）"
       : backend.kind === "bwrap"
         ? "bubblewrap"
         : backend.kind === "sandbox-exec"

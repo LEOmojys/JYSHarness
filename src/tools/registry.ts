@@ -9,6 +9,7 @@ import path from "node:path";
 import type { PermissionDecision } from "../permissions/engine.ts";
 import type { Tool, ToolResult, ToolContext } from "./types.ts";
 import { guardPath } from "../sandbox/paths.ts";
+import { redactSecrets } from "../util/redact.ts";
 import { DEFAULT_MAX_OUTPUT_CHARS, truncateOutput, validateAgainstSchema } from "./types.ts";
 
 /**
@@ -18,13 +19,12 @@ import { DEFAULT_MAX_OUTPUT_CHARS, truncateOutput, validateAgainstSchema } from 
  * `toolCheck`，它的写入就**完全绕过** `guardPath` —— 插件能写工作区外，而内置 Write 不能。
  * 这种"能力因作者是否细心而不同"的差异，等于把沙箱承诺交给了第三方自觉。
  *
- * 做法：工具 schema 里出现常见的路径参数名、且自己没声明 toolCheck 时，注入一个
+ * 做法：工具 schema 里出现常见的路径参数名、在工具自己的检查之外加一个
  * 基于 `guardPath` 的校验；只校验"看起来像路径"的参数，避免误伤普通字符串参数。
  */
 const PATH_INPUT_KEYS = ["file_path", "path", "target", "dest", "file", "filename"];
 
 export function withDefaultsPathGuard(tool: Tool): Tool {
-  if (tool.toolCheck) return tool;
   const props = (tool.inputSchema as { properties?: Record<string, unknown> } | undefined)?.properties ?? {};
   const keys = PATH_INPUT_KEYS.filter((key) => Object.hasOwn(props, key));
   if (!keys.length) return tool;
@@ -40,7 +40,9 @@ export function withDefaultsPathGuard(tool: Tool): Tool {
         if (decision?.behavior === "deny") return decision;
         if (decision?.behavior === "ask") approval ??= decision;
       }
-      return approval;
+      const custom = tool.toolCheck?.(input, ctx);
+      if (custom?.behavior === "deny") return custom;
+      return approval ?? custom ?? null;
     },
   };
 }
@@ -94,6 +96,9 @@ export interface ToolCallRequest {
 
 /** A resolved call: either executable or a pre-baked error result. */
 export interface PreparedCall {
+  /** Re-check after earlier calls and approvals in the same batch. */
+  checkApproval?: () => boolean;
+  approvedMemoryRevision?: string;
   request: ToolCallRequest;
   tool?: Tool;
   errorResult?: ToolResult;
@@ -205,7 +210,8 @@ export async function executeCall(
   const frame = checkpoints?.beginCall();
   // 只读工具允许自动重试：超时 / 抛错都是一次就放弃太脆。
   const attempts = 1 + (tool.isReadOnly ? Math.max(0, tool.retries ?? 0) : 0);
-  const runTool = () => runWithTimeout(tool, call.request.input, ctx);
+  const runTool = () => runWithTimeout(tool, call.request.input, call.approvedMemoryRevision
+    ? { ...ctx, approvedMemoryRevision: call.approvedMemoryRevision, checkApproval: call.checkApproval } : ctx);
   const runInFrame = frame && checkpoints ? () => checkpoints.track(frame, runTool) : runTool;
   try {
     let attempt = 0;
@@ -232,7 +238,8 @@ export async function executeCall(
     }
     // 单一出口做输出截断：任何工具（含 MCP、插件）都逃不掉。
     const cap = tool.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS;
-    const clipped = truncateOutput(result.content, cap);
+    // Mask before truncating: a tail could otherwise lose the field name.
+    const clipped = truncateOutput(redactSecrets(result.content), cap);
     if (clipped.truncated) {
       return {
         ...result,
@@ -240,13 +247,13 @@ export async function executeCall(
         metadata: { ...(result.metadata ?? {}), truncated: { limit: cap, original: result.content.length } },
       };
     }
-    return result;
+    return clipped.content === result.content ? result : { ...result, content: clipped.content };
   } catch (err) {
     checkpoints?.commitCall(frame);
     const message = err instanceof Error ? err.message : String(err);
     if (message.toLowerCase().includes("abort")) {
       return { content: "Tool execution aborted by user.", isError: true };
     }
-    return { content: "Tool threw an error: " + message, isError: true };
+    return { content: "Tool threw an error: " + redactSecrets(message), isError: true };
   }
 }

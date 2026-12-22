@@ -1,14 +1,14 @@
 /** 崩溃恢复验证：杀进程 → 从 JSONL 续跑。 */
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, existsSync } from "node:fs";
-import os from "node:os";
+import { readFileSync, existsSync } from "node:fs";
+import { testWorkspace } from "./testWorkspace.ts";
 import path from "node:path";
 import { SessionStore } from "../src/session/store.ts";
 import { Logger } from "../src/util/log.ts";
 
 const NL = String.fromCharCode(10);
 const logger = new Logger("error");
-const ws = mkdtempSync(path.join(os.tmpdir(), "jys-crash-"));
+const ws = testWorkspace("crash");
 const results: { name: string; ok: boolean; detail?: string }[] = [];
 const check = (name: string, ok: boolean, detail = "") => {
   results.push({ name, ok, detail });
@@ -106,4 +106,3 @@ check("续跑后文件仍无坏行", bad2 === 0, "坏行 " + bad2);
 const failed = results.filter((r) => !r.ok);
 console.log(NL + "=== " + (results.length - failed.length) + "/" + results.length + " 通过 ===");
 if (failed.length) { for (const f of failed) console.log("  - " + f.name + (f.detail ? ": " + f.detail : "")); process.exitCode = 1; }
-else console.log("工作区：" + ws);

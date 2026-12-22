@@ -355,18 +355,6 @@ function todoCount(text: string): number {
   return count;
 }
 
-function countToken(text: string, token: string): number {
-  let count = 0;
-  let from = 0;
-  while (true) {
-    const at = text.indexOf(token, from);
-    if (at < 0) break;
-    count++;
-    from = at + token.length;
-  }
-  return count;
-}
-
 /**
  * 体量预算按"这个文件是干什么的"分类，而不是一刀切。
  *

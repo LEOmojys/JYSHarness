@@ -79,12 +79,15 @@ test("lock: a lock left by a dead process is taken over immediately", async () =
   const file = path.join(dir, "repo.lock");
   // 999999 基本必然不存在的 pid（比等 10 分钟 mtime 过期现实得多）
   writeFileSync(file, "999999", "utf8");
+  writeFileSync(file + ".reap", "999999", "utf8");
   const started = Date.now();
   const res = await withRepoLock(r, () => "ok", { waitMs: 3_000, pollMs: 50 });
   const elapsed = Date.now() - started;
   assert.equal(res.ok, true, res.ok ? "" : res.error);
   assert.ok(elapsed < 1_000, "应立即接管，实际等了 " + elapsed + "ms");
   assert.equal(existsSync(file), false, "完成后锁文件必须清理");
+  assert.equal(existsSync(file + ".reap"), false);
+  assert.equal(existsSync(file + ".reap.reap"), false);
 });
 
 test("lock:同一进程内的并发调用排队，不交错（进程内队列）", async () => {
@@ -102,6 +105,32 @@ test("lock:同一进程内的并发调用排队，不交错（进程内队列）
   }, { waitMs: 5_000, pollMs: 20 });
   await Promise.all([first, second]);
   assert.deepEqual(order, ["a-start", "a-end", "b-start", "b-end"], "必须串行，不能交错");
+});
+
+test("lock: reject nested create/remove immediately and release after an exception", async () => {
+  const root = repo();
+  const made = await createWorktree(root, "existing");
+  if (!made.ok) return assert.fail(made.error);
+  await assert.rejects(withRepoLock(root, async () => {
+    for (const outcome of [await createWorktree(root, "nested"), await removeWorktree(root, made.path)]) {
+      if (outcome.ok) assert.fail("nested operation bypassed the lock");
+      assert.match(outcome.error, /重复获取/);
+    }
+    assert.ok(existsSync(made.path));
+    throw new Error("interrupted");
+  }), /interrupted/);
+  assert.equal((await removeWorktree(root, made.path)).ok, true);
+});
+
+test("lock: concurrent create and remove run in submission order", async () => {
+  const root = repo();
+  const [made, removed, restored] = await Promise.all([
+    createWorktree(root, "race"),
+    removeWorktree(root, path.join(root, ".harness", "worktrees", "race")),
+    createWorktree(root, "race"),
+  ]);
+  for (const r of [made, removed, restored]) assert.ok(r.ok, r.ok ? "" : r.error);
+  assert.ok(restored.ok && existsSync(path.join(restored.path, "a.txt")));
 });
 
 test("lock: 上一次运行残留的同 pid 锁文件按陈旧处理", async () => {

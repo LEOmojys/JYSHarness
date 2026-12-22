@@ -2,8 +2,8 @@
  * Permission decision pipeline (ch.5.4) — deny rules always win.
  *
  * Order is deliberate and must not be reordered:
- *   hardcoded denial -> deny rule -> ask rule -> tool check ->
- *   allow rule -> mode policy -> default(ask)
+ *   mandatory restrictions -> deny -> tool check -> ask -> allow ->
+ *   mode defaults. The approval policy can only turn an ask into a denial.
  *
  * Every branch returns a *reason* so the UI can explain itself. A permission
  * system that cannot explain its decision trains users to blindly approve.
@@ -15,20 +15,32 @@ import {
   type RuleSet,
 } from "./rules.ts";
 
-export type PermissionMode =
-  | "default"
-  | "acceptEdits"
-  | "plan"
-  | "bypassPermissions"
-  | "dontAsk"
-  | "auto";
+export const PERMISSION_MODES = ["default", "plan", "auto", "bypassPermissions", "acceptEdits", "dontAsk"] as const;
+export type PermissionMode = typeof PERMISSION_MODES[number];
+export type ApprovalPolicy = "ask" | "never";
+
+export function isPermissionMode(value: unknown): value is PermissionMode {
+  return PERMISSION_MODES.some(mode => mode === value);
+}
+
+export function isApprovalPolicy(value: unknown): value is ApprovalPolicy {
+  return value === "ask" || value === "never";
+}
+
+export function ordinaryPrompt(d: PermissionDecision): boolean {
+  return d.behavior === "ask" && (d.reason === "default_ask" || d.reason === "auto_needs_review");
+}
 
 export type PermissionBehavior = "allow" | "deny" | "ask";
 
 export type PermissionReason =
+  | "credential_deny"
+  | "sensitive_read"
+  | "external_read"
   | "hardcoded_deny"
   | "rule_deny"
   | "rule_ask"
+  | "hook_ask"
   | "tool_check_deny"
   | "tool_check_ask"
   | "rule_allow"
@@ -49,6 +61,10 @@ export interface PermissionDecision {
   matchedRule?: PermissionRule;
   /** Rule the user could add to stop being asked. */
   suggestedRule?: string;
+  /** Only ordinary prompts may be remembered. */
+  canRemember?: boolean;
+  /** Host-generated binding to the reviewed memory change. */
+  memoryRevision?: string;
 }
 
 export interface PermissionRequest {
@@ -56,12 +72,17 @@ export interface PermissionRequest {
   input: Record<string, unknown>;
   isReadOnly: boolean;
   isDestructive?: boolean;
+  hookAsk?: string;
+  /** Absolute requested path and resolved target, computed by the tool host. */
+  paths?: { requested: string; resolved: string; realRoot: string };
   /** Tool-specific override, evaluated before generic rules. */
   toolCheck?: (input: Record<string, unknown>) => PermissionDecision | null;
 }
 
 export interface DecisionContext {
   mode: PermissionMode;
+  approvalPolicy?: ApprovalPolicy;
+  autoApproveEdits?: boolean;
   rules: RuleSet;
   /** Filesystem sandbox mode; readonly forces writes to ask/deny. */
   sandboxMode: "read-only" | "workspace-write" | "danger-full-access";
@@ -100,6 +121,18 @@ export function decidePermission(
   req: PermissionRequest,
   ctx: DecisionContext,
 ): PermissionDecision {
+  const decision = evaluateRequest(req, ctx);
+  if (decision.behavior !== "ask") return decision;
+  if (ctx.mode === "dontAsk" || ctx.approvalPolicy === "never") {
+    return {
+      behavior: "deny", reason: "mode_dont_ask", matchedRule: decision.matchedRule,
+      message: "当前策略拒绝需要审批的操作（" + decision.reason + "）。",
+    };
+  }
+  return decision;
+}
+
+function evaluateRequest(req: PermissionRequest, ctx: DecisionContext): PermissionDecision {
   // Defensive: a caller without a rule set should behave like "no rules",
   // never crash the tool call.
   if (!ctx.rules) ctx = { ...ctx, rules: { allow: [], deny: [], ask: [] } };
@@ -125,9 +158,25 @@ export function decidePermission(
   const PATH_TOOLS = new Set(["Read", "Write", "Edit", "NotebookEdit", "Glob", "Grep"]);
   const baseCandidates = PATH_TOOLS.has(req.toolName) ? contentCandidates(content) : [content];
   const candidates = [...new Set([...baseCandidates, ...(absoluteContent && absoluteContent !== content ? [absoluteContent] : [])])];
-  let hits = candidates
+  const spellings = (absolute: string, root: string) => [
+    ...contentCandidates(absolute),
+    ...contentCandidates(permissionContentFor(req.toolName, { file_path: absolute }, root)),
+  ];
+  const paths = req.paths;
+  const groups = paths && PATH_TOOLS.has(req.toolName) ? [
+    spellings(paths.requested, ctx.workspaceRoot),
+    spellings(paths.resolved, paths.realRoot),
+  ] : [];
+  // A deny/ask applies to either path. A path-scoped allow must cover both.
+  let hits = [...new Set([...candidates, ...groups.flat()])]
     .map((c) => matchRules(ctx.rules, req.toolName, c))
     .filter((h): h is NonNullable<typeof h> => Boolean(h));
+  if (paths && (req.toolName === "Grep" || req.toolName === "Glob")) {
+    for (const value of groups.flat()) {
+      const read = matchRules(ctx.rules, "Read", value);
+      if (read && read.behavior !== "allow") hits.push(read);
+    }
+  }
 
   // deny / ask 规则也要逐段看：`Bash(rm *)` 必须能挡住 `git status && rm -rf build`。
   // 不这样做，拒绝规则只对"整条命令恰好长得像"的情况生效，等于形同虚设。
@@ -149,7 +198,7 @@ export function decidePermission(
   const match =
     hits.find((h) => h.behavior === "deny") ??
     hits.find((h) => h.behavior === "ask") ??
-    hits.find((h) => h.behavior === "allow") ??
+    hits.find((h) => h.behavior === "allow" && groups.every(group => group.some(value => ruleMatches(h.rule, req.toolName, value)))) ??
     null;
   if (match?.behavior === "deny") {
     return {
@@ -159,19 +208,27 @@ export function decidePermission(
       matchedRule: match.rule,
     };
   }
+  if (ctx.mode === "plan" && !req.isReadOnly) {
+    return { behavior: "deny", reason: "mode_plan_deny", message: "只读规划禁止调用非只读工具。" };
+  }
+  if (ctx.sandboxMode === "read-only" && WRITE_TOOLS.has(req.toolName)) {
+    return { behavior: "deny", reason: "tool_check_deny", message: "Filesystem sandbox is read-only; writes are blocked." };
+  }
+  // Even an explicit ask must not skip a mandatory tool/path restriction.
+  const toolDecision = req.toolCheck?.(req.input) ?? null;
+  if (toolDecision && toolDecision.behavior !== "allow") return toolDecision;
+
+  if (req.hookAsk !== undefined) {
+    return { behavior: "ask", reason: "hook_ask", message: req.hookAsk };
+  }
   if (match?.behavior === "ask") {
     return {
       behavior: "ask",
       reason: "rule_ask",
       message: `${match.rule.source} rule requires confirmation.`,
       matchedRule: match.rule,
-      suggestedRule: `${req.toolName}(${content || "*"})`,
     };
   }
-
-  // --- Tool-specific check (path containment, etc.) ---
-  const toolDecision = req.toolCheck?.(req.input) ?? null;
-  if (toolDecision && toolDecision.behavior !== "allow") return toolDecision;
 
   if (match?.behavior === "allow") {
     // 允许规则必须覆盖**整条**命令，而不只是其中一段。
@@ -210,34 +267,16 @@ export function decidePermission(
   }
 
   // --- Mode policy ---
+  if ((ctx.mode === "acceptEdits" || ctx.autoApproveEdits === true) && WRITE_TOOLS.has(req.toolName)) {
+    return { behavior: "allow", reason: "mode_accept_edits", message: "自动接受普通工作区文件编辑。" };
+  }
   switch (ctx.mode) {
     case "bypassPermissions":
       return { behavior: "allow", reason: "mode_bypass", message: "bypassPermissions mode." };
     case "plan":
-      // 走到这里一定是非只读工具。plan 模式的契约是"只读"，判据必须是 isReadOnly，
-      // 而不是"是不是已知的写工具"：Bash/PowerShell 既不在 WRITE_TOOLS、也没有
-      // isDestructive，用旧判据会被直接放行 —— plan 模式下 shell 能随意写文件，
-      // 只读承诺就是假的。
-      return {
-        behavior: "deny",
-        reason: "mode_plan_deny",
-        message: "Plan mode is read-only. Exit plan mode to make changes.",
-      };
     case "acceptEdits":
-      if (WRITE_TOOLS.has(req.toolName) && ctx.sandboxMode !== "read-only") {
-        return {
-          behavior: "allow",
-          reason: "mode_accept_edits",
-          message: "acceptEdits mode auto-approves file edits.",
-        };
-      }
-      break;
     case "dontAsk":
-      return {
-        behavior: "deny",
-        reason: "mode_dont_ask",
-        message: "dontAsk mode: operations needing approval are auto-denied.",
-      };
+      break;
     case "auto": {
       // 风险分类器（ch.5.7）：只放行"能证明安全"的，其余一律升到 ask。
       // 它绝不越过前面的 hardcoded deny 与 deny 规则 —— 位置就在这条链的末尾。
@@ -263,15 +302,6 @@ export function decidePermission(
     }
     case "default":
       break;
-  }
-
-  // --- Sandbox interaction ---
-  if (ctx.sandboxMode === "read-only" && WRITE_TOOLS.has(req.toolName)) {
-    return {
-      behavior: "deny",
-      reason: "tool_check_deny",
-      message: "Filesystem sandbox is read-only; writes are blocked.",
-    };
   }
 
   return {

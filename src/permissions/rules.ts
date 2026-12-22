@@ -151,6 +151,7 @@ export function permissionContentFor(
     case "Read":
     case "Write":
     case "Edit":
+    case "NotebookEdit":
     case "Glob":
     case "Grep": {
       const raw = pick("file_path") || pick("path") || pick("pattern");
@@ -171,4 +172,18 @@ export function permissionContentFor(
     default:
       return pick("command") || pick("file_path") || pick("path") || pick("url") || "";
   }
+}
+
+/** Directory approval never implicitly approves a file-specific Read/Grep/Glob rule. */
+export function restrictedSearchPath(
+  rules: RuleSet | undefined, tool: "Grep" | "Glob", root: string, file: string,
+): boolean {
+  if (!rules || (!rules.deny.length && !rules.ask.length)) return false;
+  const candidates = [...contentCandidates(file), ...contentCandidates(path.relative(root, file))];
+  return [...rules.deny, ...rules.ask].some(rule => {
+    // An unscoped prompt for this search tool has already been answered at the gate.
+    const prompted = rule.ruleBehavior === "ask" && rule.ruleValue.ruleContent === undefined &&
+      ruleMatches(rule, tool, "");
+    return !prompted && candidates.some(value => ruleMatches(rule, "Read", value) || ruleMatches(rule, tool, value));
+  });
 }

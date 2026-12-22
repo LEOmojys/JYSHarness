@@ -9,7 +9,7 @@
  * 想接真模型：HARNESS_E2E_REAL=1 + 配好 provider 环境变量（见 README）。
  */
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Session } from "../src/core/session.ts";

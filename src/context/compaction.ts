@@ -1,22 +1,24 @@
 /**
  * Context compaction (ch.3.3 / ch.8.4). Progressive: cheapest release first,
- * LLM summarisation only as the last resort.
+ * Keep the original prefix available until summarisation has finished.
  *
  *   L1 microcompact  stub old tool output (and oversized tool input)
- *   L2 snip          drop the oldest turns (keep head + recent window)
- *   L3 summarise     LLM-compress the *old prefix* into a handoff note
+ *   L2 summarise     LLM-compress the *old prefix* into a handoff note
+ *   L3 snip          fallback when a handoff is unavailable
  *
  * 三条用测试换来的规则，写在这里免得下次又踩：
  *   1. 摘要只压缩"老前缀"，最近几条原样留在后面。整段替换成一条摘要，等于把
  *      用户刚说的话也压掉了 —— 模型看不到原始指令，只能靠摘要复述。
- *   2. 摘要 prompt 的截断必须是 head+tail。slice(0, N) 会把对话最新的部分丢掉，
- *      而那里才是"现在在做什么"，摘要会精确地记住开头、忘掉当前任务。
+ *   2. 大窗口按消息分段，保留中部诊断与原始标识，所有分段完成后再替换历史。
  *   3. tool_use / tool_result 必须成对。任何裁剪之后都要过 repairToolPairs，
  *      否则一个孤立的 tool_result 就是 400。
  */
 import type { Message, TextBlock, ToolResultBlock, Usage } from "../core/types.ts";
-import { getText, textBlock } from "../core/types.ts";
-import { estimateMessagesTokens } from "../util/tokens.ts";
+import { diagnostics } from "../util/excerpts.ts";
+import { redactSecrets } from "../util/redact.ts";
+import { foldProse, groupMaterial, missingEvidence } from "./summaryMaterial.ts";
+import { getText } from "../core/types.ts";
+import { estimatorFor, estimateMessagesTokens, estimateTokens } from "../util/tokens.ts";
 import type { ModelProvider, StreamEvent } from "../providers/types.ts";
 
 export interface CompactionConfig {
@@ -24,7 +26,7 @@ export interface CompactionConfig {
   softLimit: number;
   /** Below this we stop compacting. */
   targetTokens: number;
-  /** Messages always kept intact at the tail. */
+  /** Preferred tail size. Automatic summaries also account for the size of each message. */
   keepRecentMessages: number;
   /** Tool results older than this many messages may be stubbed. */
   microcompactAge: number;
@@ -37,15 +39,11 @@ export const DEFAULT_COMPACTION: CompactionConfig = {
   microcompactAge: 8,
 };
 
-/**
- * Thresholds derived from the model context window instead of magic numbers.
- * 75% triggers compaction (leaves room for the reply), 40% is the target after
- * compaction (leaves room to keep working).
- */
+/** Small windows need a larger share for tool overhead and the next reply. */
 export function deriveCompaction(contextWindow: number): CompactionConfig {
   const w = Math.max(2_000, Math.floor(contextWindow));
   return {
-    softLimit: Math.floor(w * 0.75),
+    softLimit: Math.floor(w * (w < 16_000 ? 0.75 : 0.9)),
     targetTokens: Math.floor(w * 0.4),
     keepRecentMessages: w < 16_000 ? 6 : 12,
     microcompactAge: w < 16_000 ? 4 : 8,
@@ -161,7 +159,7 @@ export function microcompact(
         const stub: ToolResultBlock = {
           type: "tool_result",
           tool_use_id: b.tool_use_id,
-          content: "[earlier tool output elided by compaction: " + b.content.length + " chars]",
+          content: "[earlier tool output elided by compaction: " + b.content.length + " chars]\n" + diagnostics(redactSecrets(b.content), 220),
           is_error: b.is_error,
         };
         return stub;
@@ -182,25 +180,20 @@ export function microcompact(
   return { messages: next, stubbed, stubbedInputs };
 }
 
-/** L2: drop the oldest turns, keeping the first user message and a recent tail. */
+/** Fallback: use the same pinned messages and tool boundaries as the summary. */
 export function snip(messages: Message[], keepRecent: number): { messages: Message[]; dropped: number } {
   if (messages.length <= keepRecent + 2) return { messages, dropped: 0 };
-  const first = messages[0];
-  const keepHead = first.role === "user" && !isToolResultOnly(first);
-  const head = keepHead ? [first] : [];
-  let start = Math.max(head.length, messages.length - keepRecent);
-  // Never start on a tool_result-only message: it would orphan the tool_use.
-  while (start < messages.length && isToolResultOnly(messages[start])) start++;
-  if (start >= messages.length) return { messages, dropped: 0 };
-  const kept = messages.slice(start);
-  const dropped = start - head.length;
+  const split = splitForSummary(messages, keepRecent);
+  const dropped = split.older.length;
+  if (!dropped) return { messages, dropped: 0 };
+  const supplement = missingEvidence(split.older, "", Math.min(512, Math.floor(contextTokens(split.older) / 10)));
   const marker: Message = {
     role: "user",
     isMeta: true,
-    content: [{ type: "text", text: "[snip] " + dropped + " earlier messages were dropped to save context." }],
+    content: [{ type: "text", text: "[snip] " + dropped + " earlier messages were dropped to save context." + supplement }],
   };
-  const repaired = repairToolPairs([...head, marker, ...kept]);
-  return { messages: repaired.messages, dropped };
+  const kept = applySummary(split, marker);
+  return contextTokens(kept) < contextTokens(messages) ? { messages: kept, dropped } : { messages, dropped: 0 };
 }
 
 /**
@@ -270,31 +263,62 @@ export interface SummarySplit {
  * 并且**至少要留 1 条 tail**：当消息条数少但每条很大时（一次大文件 Read 就够），
  * 旧实现会返回 older=[]，调用方随即把整段历史（含用户刚发的指令）替换成一条摘要。
  */
-export function splitForSummary(messages: Message[], keepRecent: number): SummarySplit {
+export function splitForSummary(messages: Message[], keepRecent: number, tailBudget = Infinity, measure = contextTokens): SummarySplit {
   const first = messages[0];
   const keepHead = !!first && first.role === "user" && !isToolResultOnly(first);
   const floor = keepHead ? 1 : 0;
   // 能给 tail 的条数：至少 1，至多 keepRecent，且必须给 older 留出位置。
-  const tailTarget = Math.max(0, Math.min(keepRecent, messages.length - floor - 1));
+  const tailTarget = Math.min(Math.max(1, keepRecent), messages.length - floor - 1);
   if (tailTarget < 1) return { anchor: null, older: [], tail: messages };
   let start = Math.max(floor, messages.length - tailTarget);
-  while (start < messages.length && isToolResultOnly(messages[start])) start++;
+  // Leave headroom for the note and subsequent tool calls. Never sacrifice the
+  // newest exchange to hit the target, even when one result alone is too large.
+  if (Number.isFinite(tailBudget)) {
+    let remaining = tailBudget;
+    for (let i = messages.length - 1; i >= start; i--) {
+      remaining -= measure([messages[i]]);
+      if (remaining < 0 && i < messages.length - 2) {
+        start = i + 1;
+        break;
+      }
+    }
+  }
+  // If a result straddles the boundary, preserve the whole batch, including its call.
+  while (start > floor && messages[start].content.some(b => b.type === "tool_result")) start--;
   if (start <= floor || start >= messages.length) return { anchor: null, older: [], tail: messages };
+  const older = messages.slice(floor, start);
+  const tail = messages.slice(start);
+  // A task can span dozens of tool rounds. A tool result or budget note also has
+  // role=user, but neither should displace the user's actual instruction/images.
+  const latest = messages.findLastIndex(m => m.role === "user" && !m.isMeta &&
+    m.content.some(b => b.type === "text" || b.type === "image") &&
+    !m.content.some(b => b.type === "tool_result"));
+  if (latest >= floor && latest < start) {
+    tail.unshift(...older.splice(latest - floor, 1));
+  }
+  // Don't pay to summarise the previous handoff alone on every subsequent step.
+  if (!older.length || (older.length === 1 && older[0].isMeta &&
+    /^\[(context compacted|snip)\]/.test(getText(older[0].content)))) {
+    return { anchor: null, older: [], tail: messages };
+  }
   return {
     anchor: keepHead ? first : null,
-    older: messages.slice(floor, start),
-    tail: messages.slice(start),
+    older, tail,
   };
 }
 
 export interface SummaryOptions {
-  /** Character budget for the transcript block. Defaults to 120k chars (~30k tokens). */
+  contextWindow?: number;
+  /** Explicit single-request override, still bounded by the token window. */
   maxChars?: number;
   /** Extra instruction from /compact <focus>. */
   focus?: string;
   signal?: AbortSignal;
   maxTokens?: number;
   onUsage?: (usage: Usage) => void;
+  onBudgetExceeded?: () => void;
+  isCurrent?: () => boolean;
+  onIncomplete?: () => void;
 }
 
 export const SUMMARY_SYSTEM =
@@ -304,12 +328,13 @@ export const SUMMARY_SYSTEM =
 export function renderMessage(m: Message, perBlock = 800): string {
   const body = m.content
     .map((b) => {
-      if (b.type === "text") return b.text;
-      if (b.type === "tool_use") return "[tool_use " + b.name + " " + JSON.stringify(b.input).slice(0, 500) + "]";
+      if (b.type === "text") return redactSecrets(b.text);
+      if (b.type === "tool_use") return "[tool_use " + b.name + " " + fitTranscript(redactSecrets(JSON.stringify(b.input)), 500) + "]";
       if (b.type === "image") return "[image " + b.mediaType + "]";
       // 推理段落不进摘要：它是模型的草稿，不是结论
       if (b.type === "thinking") return "";
-      return "[tool_result] " + b.content.slice(0, perBlock);
+      // Preserve diagnostics in the middle as well as the command and final status.
+      return "[tool_result] " + fitTranscript(redactSecrets(b.content), perBlock);
     })
     .join("\n");
   return (m.isMeta ? "SYSTEM_NOTE" : m.role.toUpperCase()) + ": " + body;
@@ -317,24 +342,25 @@ export function renderMessage(m: Message, perBlock = 800): string {
 
 /**
  * 截断也要保住"最新"。
- * 按 25% 头 + 75% 尾分配预算：头是原始目标，尾是当前正在做的事，中间的死路最不重要 ——
- * 而 slice(0, N) 恰好留下了最不重要的那一段。
+ * 按长度保留开头和结尾，从中间优先补回诊断和标识。
  */
 export function fitTranscript(text: string, maxChars: number): string {
-  if (maxChars <= 0 || text.length <= maxChars) return text;
-  const headChars = Math.floor(maxChars * 0.25);
-  const tailChars = Math.max(0, maxChars - headChars - 64);
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  if (maxChars < 80) return text.slice(-maxChars);
+  const headChars = Math.floor((maxChars - 64) * 0.25);
+  const reserve = Math.min(600, Math.floor(maxChars * 0.4));
+  const middle = diagnostics(text.slice(headChars, text.length - (maxChars - headChars - 64 - reserve)), reserve);
+  const tailChars = Math.max(0, maxChars - headChars - 64 - middle.length);
   const omitted = Math.max(0, text.length - headChars - tailChars);
   return (
     text.slice(0, headChars) +
     "\n\n[... " + omitted + " chars omitted by compaction ...]\n\n" +
-    text.slice(text.length - tailChars)
+    middle + text.slice(text.length - tailChars)
   );
 }
 
-export function buildSummaryPrompt(messages: Message[], opts: SummaryOptions = {}): string {
-  const transcript = messages.map((m) => renderMessage(m)).join("\n\n");
-  const body = fitTranscript(transcript, opts.maxChars ?? 120_000);
+function summaryHeader(focus?: string): string {
   const lines = [
     "Compress the conversation below into a handoff note for your future self.",
     "Your future self sees ONLY this note plus the last few messages verbatim, so",
@@ -351,35 +377,89 @@ export function buildSummaryPrompt(messages: Message[], opts: SummaryOptions = {
     "Rules: no pleasantries, no dead ends, keep code identifiers verbatim, max 800 words.",
     "Output only the note.",
   ];
-  if (opts.focus && opts.focus.trim()) {
-    lines.push("", "Extra focus requested by the user: " + opts.focus.trim());
+  if (focus?.trim()) {
+    lines.push("", "Extra focus requested by the user: " + focus.trim());
   }
-  return lines.join("\n") + "\n\n<transcript>\n" + body + "\n</transcript>";
+  return lines.join("\n") + "\n\n<transcript>\n";
 }
 
-/** L3: LLM summarisation. Returns a single handoff message, or null on failure. */
-export async function summarizeTranscript(
-  provider: ModelProvider,
-  model: string,
-  messages: Message[],
-  opts: SummaryOptions = {},
-): Promise<Message | null> {
+function renderHistory(messages: Message[], limit: number): string[] {
+  const blocks = messages.map(m => renderMessage(m));
+  if (blocks.reduce((sum, block) => sum + block.length + 2, 0) <= limit) return blocks;
+  return blocks.map((block, i) => {
+    const message = messages[i]!;
+    if (message.isMeta || message.content.length !== 1 || message.content[0].type !== "text") return block;
+    const prefix = message.role.toUpperCase() + ": ";
+    return prefix + foldProse(block.slice(prefix.length));
+  });
+}
+
+/** Spread a constrained preview across the history. Short messages release
+ * their unused share to larger ones; retain a sample from each large middle. */
+function preview(blocks: string[], limit: number): string {
+  const sizes = blocks.map(b => b.length).sort((a,b) => a - b);
+  let remaining = limit - 2 * (blocks.length - 1);
+  let cap = 0;
+  for (let i = 0; i < sizes.length; i++) {
+    cap = Math.floor(remaining / (sizes.length - i));
+    if (sizes[i] > cap) break;
+    remaining -= sizes[i];
+  }
+  if (cap < 180) return fitTranscript(blocks.join("\n\n"), limit);
+  return blocks.map(block => {
+    if (block.length <= cap) return block;
+    const width = Math.floor((cap - 80) / 3);
+    const middle = Math.floor((block.length - width) / 2);
+    const missing = block.length - width * 3;
+    return block.slice(0, width) + " [... " + missing + " chars omitted by compaction ...] " +
+      block.slice(middle, middle + width) + " [...] " + block.slice(-width);
+  }).join("\n\n");
+}
+
+function fitPrompt(blocks: string[], opts: SummaryOptions, maxChars: number, estimate = estimateTokens): string {
+  const window = opts.contextWindow ?? 200_000;
+  const inputBudget = window - summaryOutputLimit(opts) - estimate(SUMMARY_SYSTEM) - 128;
+  const header = summaryHeader(opts.focus);
+  const suffix = "\n</transcript>";
+  if (opts.focus && estimate(header + suffix) + 128 > inputBudget) return "";
+  const transcript = blocks.join("\n\n");
+  while (maxChars > 0) {
+    const text = header + (transcript.length <= maxChars ? transcript : preview(blocks, maxChars)) + suffix;
+    const cost = estimate(text) + 4;
+    if (cost <= inputBudget) return text;
+    maxChars = Math.floor(Math.min(maxChars, transcript.length) * Math.min(0.85, inputBudget / cost));
+  }
+  return "";
+}
+
+export function buildSummaryPrompt(messages: Message[], opts: SummaryOptions = {}): string {
+  const limit = opts.maxChars ?? summaryBudgetChars(opts.contextWindow ?? 200_000);
+  return fitPrompt(renderHistory(messages, limit), opts, limit);
+}
+
+function summaryOutputLimit(opts: SummaryOptions): number {
+  return Math.min(opts.maxTokens ?? 2048, Math.floor((opts.contextWindow ?? 200_000) / 4));
+}
+
+async function summarizePart(provider: ModelProvider, model: string, prompt: string, opts: SummaryOptions): Promise<string | null> {
   const request = {
     model,
     system: SUMMARY_SYSTEM,
-    messages: [
-      { role: "user" as const, content: [{ type: "text" as const, text: buildSummaryPrompt(messages, opts) }] },
-    ],
+    messages: [{ role: "user" as const, content: [{ type: "text" as const, text: prompt }] }],
     tools: [],
-    maxTokens: opts.maxTokens ?? 2048,
+    maxTokens: summaryOutputLimit(opts),
+    requireComplete: true,
+    disableThinking: true,
     signal: opts.signal,
   };
   let summary = "";
+  let completed = false;
   try {
     for await (const ev of provider.stream(request) as AsyncGenerator<StreamEvent>) {
       if (ev.type === "text_delta") summary += ev.text;
       if (ev.type === "done") {
         if (ev.message.usage) opts.onUsage?.(ev.message.usage);
+        completed = ev.message.stopReason === "end_turn" || ev.message.stopReason === "stop_sequence";
         const finalText = getText(ev.message.content);
         if (finalText.trim()) summary = finalText;
       }
@@ -387,17 +467,76 @@ export async function summarizeTranscript(
   } catch {
     return null;
   }
-  if (!summary.trim()) return null;
-  return {
-    role: "user",
-    isMeta: true,
-    content: [
-      {
-        type: "text",
-        text: "[context compacted] Summary of the earlier conversation:\n\n" + summary.trim(),
-      },
-    ],
-  };
+  return completed && !opts.signal?.aborted && summary.trim() ? summary.trim() : null;
+}
+
+/** Never commit a partially completed set of summaries. Reuse one small earlier
+ * handoff verbatim, periodically consolidating it to prevent unbounded growth. */
+export async function summarizeTranscript(
+  provider: ModelProvider,
+  model: string,
+  messages: Message[],
+  opts: SummaryOptions = {},
+): Promise<Message | null> {
+  const window = opts.contextWindow ?? 200_000;
+  const limit = opts.maxChars ?? summaryBudgetChars(window);
+  const current = () => !opts.signal?.aborted && opts.isCurrent?.() !== false;
+  if (!current() || !messages.length) return null;
+  const prior = messages[0].isMeta ? redactSecrets(getText(messages[0].content)) : "";
+  const reuse = window >= 128_000 && messages.length > 1 && prior.startsWith("[context compacted]") &&
+    estimateTokens(prior) <= 2048 && contextTokens(messages.slice(1)) > 4096;
+  const source = reuse ? messages.slice(1) : messages;
+  const blocks = renderHistory(source, limit);
+  const segmented = window >= 128_000 && opts.maxChars === undefined;
+  // Dense Latin logs can fit more characters in the same token allowance.
+  const partChars = segmented ? 200_000 : limit;
+  // Keep a parallel tool batch and its evidence together at segment boundaries.
+  const units: string[] = [];
+  for (let i = 0; i < blocks.length; i++) {
+    if (i && source[i].content.some(b => b.type === "tool_result") &&
+        source[i - 1].content.some(b => b.type === "tool_use")) {
+      units[units.length - 1] += "\n\n" + blocks[i];
+    } else units.push(blocks[i]);
+  }
+  // A summary request has no measured prefix. Keep the generic safety floor
+  // and account for dense inputs such as encoded data before splitting.
+  const modelEstimate = estimatorFor(provider.id, model);
+  const estimate = modelEstimate === estimateTokens ? estimateTokens :
+    (text: string) => Math.max(estimateTokens(text), modelEstimate(text));
+  const parts = segmented ? groupMaterial(units, partChars, 80_000, estimate) : [blocks];
+  // A huge pasted input must never fan out into unbounded paid calls. If
+  // necessary distribute the available space over four chronological groups.
+  const groups: string[][] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const index = Math.floor(i * Math.min(4, parts.length) / parts.length);
+    const group = groups[index] ??= [];
+    for (const block of parts[i]) group.push(block);
+  }
+  const notes: string[] = [];
+  const timeout = AbortSignal.timeout(120_000);
+  const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+  for (const group of groups) {
+    if (!current()) return null;
+    const prompt = fitPrompt(group, opts, parts.length > 4 ? 80_000 : partChars, estimate);
+    if (!prompt) {
+      opts.onBudgetExceeded?.();
+      if (notes.length) opts.onIncomplete?.();
+      return null;
+    }
+    const result = signal.aborted ? null : await summarizePart(provider, model, prompt, { ...opts, signal });
+    if (!result || !current()) {
+      if (segmented || !current() || signal.aborted) opts.onIncomplete?.();
+      return null;
+    }
+    notes.push(groups.length > 1 ? "Part " + (notes.length + 1) + "/" + groups.length + "\n" + result : result);
+  }
+  const prefix = reuse ? prior + "\n\nSubsequent work (newer changes take precedence):\n" :
+    "[context compacted] Summary of the earlier conversation:\n\n";
+  const handoff = prefix + notes.join("\n\n");
+  const budget = Math.min(2048, Math.floor(window * 0.02), Math.floor(contextTokens(source) / 6));
+  const supplement = missingEvidence(source, handoff, budget);
+  const warning = parts.length > 4 ? "\n[History sampled. Verify exact details against original records.]" : "";
+  return { role: "user", isMeta: true, content: [{ type: "text", text: handoff + supplement + warning }] };
 }
 
 /** Wire the summary + anchor + tail back together, always through the pair repairer. */
@@ -408,9 +547,7 @@ export function applySummary(split: SummarySplit, summary: Message): Message[] {
 
 
 /**
- * 摘要请求自己的字符预算。
- * 取值要同时满足两件事：装得进模型窗口（否则摘要调用自己就 413），
- * 以及足够长到不丢关键信息。上限 120k 字符 ≈ 30k tokens。
+ * 单次预览的初始字符预算。大窗口的正式摘要另按每段 Token 和字符数限额分组。
  */
 export function summaryBudgetChars(contextWindow = 200_000): number {
   const w = Math.max(2_000, Math.floor(contextWindow));

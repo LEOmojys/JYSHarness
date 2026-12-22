@@ -1,6 +1,7 @@
 /** Shared CLI bootstrap: argument parsing and session construction. */
 import path from "node:path";
 import { loadSettings, defaultSettings, type HarnessSettings } from "../core/config.ts";
+import { PROVIDER_DEFAULTS } from "../core/configStore.ts";
 import { Session } from "../core/session.ts";
 import { createProvider, loadMockScript } from "../providers/index.ts";
 import { SessionStore } from "../session/store.ts";
@@ -8,7 +9,8 @@ import { Logger } from "../util/log.ts";
 import { loadPlugins } from "../plugins/loader.ts";
 import type { PluginLoadResult } from "../plugins/types.ts";
 import type { ApprovalOutcome } from "../core/query.ts";
-import type { PermissionDecision } from "../permissions/engine.ts";
+import { isSandboxMode } from "../sandbox/paths.ts";
+import { isPermissionMode, isApprovalPolicy, type PermissionDecision } from "../permissions/engine.ts";
 
 export interface Args {
   prompt?: string;
@@ -16,6 +18,8 @@ export interface Args {
   model?: string;
   script?: string;
   mode?: string;
+  approval?: string;
+  edits?: string;
   sandbox?: string;
   workspace: string;
   resume?: string;
@@ -38,7 +42,7 @@ export interface Args {
  * 所以这里导出一份，dispatch、parseArgs、子命令全部复用同一张表。
  */
 export const GLOBAL_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  "--provider", "--model", "--script", "--mode", "--sandbox", "--resume",
+  "--provider", "--model", "--script", "--mode", "--approval", "--edits", "--sandbox", "--resume",
   "--workspace", "--max-turns", "--agent-mode", "--port",
 ]);
 
@@ -106,18 +110,20 @@ export const HELP = [
   "  --provider <anthropic|openai|deepseek|mock>   default: settings or anthropic",
   "  --model <id>                 model id",
   "  --script <file>              mock provider script (JSON turns)",
-  "  --mode <mode>                default|acceptEdits|plan|bypassPermissions|dontAsk",
+  "  --mode <mode>                default|plan|auto|bypassPermissions (legacy: acceptEdits, dontAsk)",
+  "  --approval <policy>          ask|never (never denies prompts, even with -y)",
+  "  --edits <policy>             ask|auto (ordinary file edits)",
   "  --sandbox <mode>             read-only|workspace-write|danger-full-access",
   "  --workspace <dir>            workspace root (default: cwd)",
   "  --resume <session-id>        resume a stored session",
   "  --agent-mode <mode>          default|makePlugin (plugin authoring guidance)",
   "  --port <n>                   server port for serve/desktop (default 4317)",
   "  --open                       open a browser/app window automatically",
-  "  -y, --yes                    auto-approve permission prompts (demos/tests)",
+  "  -y, --yes                    auto-approve ordinary prompts only (demos/tests)",
   "  --max-turns <n>              hard cap on loop iterations",
   "  --no-subagent                disable the Agent tool",
   "",
-  "Slash commands: /help /status /mode /sandbox /compact /context /cost /clear /sessions /resume /rules /hooks /agents /skills /exit",
+  "Slash commands: /help /status /mode /approval /edits /audit /revoke /sandbox /compact /context /cost /clear /sessions /resume /rules /hooks /agents /skills /exit",
 ].join("\n");
 
 export interface Runtime {
@@ -140,14 +146,33 @@ export interface RuntimeOptions {
 
 export function loadRuntimeSettings(args: Args, workspaceRoot: string, logger: Logger) {
   const cliSettings: HarnessSettings = {};
+  if (args.provider) cliSettings.provider = args.provider as HarnessSettings["provider"];
+  if (args.model) cliSettings.model = args.model;
   if (args.maxTurns) cliSettings.maxTurns = args.maxTurns;
-  if (args.mode && args.mode !== "help") cliSettings.permissionMode = args.mode as never;
-  if (args.sandbox) cliSettings.sandboxMode = args.sandbox as never;
+  if (args.mode !== undefined && args.mode !== "help") {
+    if (!isPermissionMode(args.mode)) throw new Error("Unknown permission mode: " + args.mode);
+    cliSettings.permissionMode = args.mode;
+  }
+  if (args.sandbox !== undefined) {
+    if (!isSandboxMode(args.sandbox)) throw new Error("Unknown sandbox mode: " + args.sandbox);
+    cliSettings.sandboxMode = args.sandbox;
+  }
+  if (args.approval !== undefined) {
+    if (!isApprovalPolicy(args.approval)) throw new Error("--approval requires ask or never");
+    cliSettings.approvalPolicy = args.approval;
+  }
+  if (args.edits !== undefined) {
+    if (args.edits !== "ask" && args.edits !== "auto") throw new Error("--edits requires ask or auto");
+    cliSettings.autoApproveEdits = args.edits === "auto";
+  }
 
   const loaded = loadSettings(workspaceRoot, cliSettings);
   // 配置里的问题（写错的 hook 等）在启动时就告诉用户，而不是运行时才炸。
   for (const warning of loaded.warnings ?? []) logger.warn("settings: " + warning);
   const settings: HarnessSettings = { ...defaultSettings(), ...loaded.settings };
+  if (!loaded.settings.model && !process.env.HARNESS_MODEL && settings.provider) {
+    settings.model = PROVIDER_DEFAULTS[settings.provider]?.model || settings.model;
+  }
   return { loaded, settings };
 }
 
@@ -184,6 +209,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<Runtime> {
   const session = new Session({
     workspaceRoot: args.workspace,
     settings,
+    managedPermissions: loaded.managedPermissions,
     rules: loaded.rules,
     provider: resolved.provider,
     model: resolved.model,
@@ -192,7 +218,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<Runtime> {
     onAlwaysAllow: opts.onAlwaysAllow,
     hooks: settings.hooks,
     compaction: settings.compaction,
-    contextWindow: settings.contextWindow,
+    contextWindow: settings.contextWindows ? undefined : settings.contextWindow,
     sessionId: args.resume,
     resumeMessages,
     enableSubagent: settings.enableSubagent !== false && !args.noSubagent,

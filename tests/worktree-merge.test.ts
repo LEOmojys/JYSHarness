@@ -20,6 +20,18 @@ function repo(): string {
   return dir;
 }
 
+test("merge: a moved task branch cannot introduce an unverified commit", async () => {
+  const dir = repo();
+  const task = await createWorktree(dir, "moving");
+  assert.ok(task.ok);
+  const original = git(dir, ["rev-parse", "HEAD"]).stdout.trim();
+  git(task.path, ["commit", "--allow-empty", "-qm", "later"]);
+  const res = mergeBranches(dir, { branches: [task.branch], revisions: new Map([[task.branch, original]]) });
+  assert.equal(res.ok, false);
+  assert.match(res.error ?? "", /分支版本已变化/);
+  assert.equal(git(dir, ["rev-parse", "HEAD"]).stdout.trim(), original);
+});
+
 test("merge: two worktrees with disjoint changes both merge in", async () => {
   const dir = repo();
   const a = await createWorktree(dir, "task-a");

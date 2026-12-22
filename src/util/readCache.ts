@@ -16,7 +16,10 @@ export interface ReadCacheEntry {
   limit: number;
   mtimeMs: number;
   size: number;
-  total: number;
+  total?: number;
+  column?: number;
+  maxPage?: number;
+  next?: { offset:number; column:number };
   content: string;
   at: number;
 }
@@ -24,8 +27,8 @@ export interface ReadCacheEntry {
 const cache = new Map<string, ReadCacheEntry>();
 let bytes = 0;
 
-function keyOf(p: string, offset: number, limit: number): string {
-  return p + "|" + offset + "|" + limit;
+function keyOf(p: string, offset: number, limit: number, column = 1, maxPage = 0): string {
+  return p + "|" + offset + "|" + limit + "|" + column + "|" + maxPage;
 }
 
 export function lookupRead(
@@ -34,23 +37,26 @@ export function lookupRead(
   limit: number,
   mtimeMs: number,
   size: number,
+  column = 1,
+  maxPage = 0,
 ): ReadCacheEntry | null {
-  const hit = cache.get(keyOf(p, offset, limit));
+  const key = keyOf(p, offset, limit, column, maxPage);
+  const hit = cache.get(key);
   if (!hit) return null;
   // 文件被改过（或替换成同尺寸的新文件）就重新读
   if (hit.mtimeMs !== mtimeMs || hit.size !== size) {
-    cache.delete(keyOf(p, offset, limit));
+    cache.delete(key);
     bytes -= hit.content.length;
     return null;
   }
   // 命中即刷新 LRU 顺序
-  cache.delete(keyOf(p, offset, limit));
-  cache.set(keyOf(p, offset, limit), hit);
+  cache.delete(key);
+  cache.set(key, hit);
   return hit;
 }
 
 export function storeRead(entry: Omit<ReadCacheEntry, "at">): void {
-  const key = keyOf(entry.path, entry.offset, entry.limit);
+  const key = keyOf(entry.path, entry.offset, entry.limit, entry.column, entry.maxPage);
   const previous = cache.get(key);
   if (previous) bytes -= previous.content.length;
   cache.set(key, { ...entry, at: Date.now() });

@@ -1,3 +1,4 @@
+import { detectBackend } from "../sandbox/policy.ts";
 import { formatCommandResult, runCommand, shellForPlatform } from "../sandbox/commands.ts";
 import { classifyCommand } from "../permissions/classify.ts";
 import { bool, num, str, type Tool } from "./types.ts";
@@ -45,7 +46,7 @@ export const BashTool: Tool = {
       description: { type: "string", description: "Short human-readable purpose (shown to the user)." },
       timeout_ms: { type: "number", description: "Timeout in milliseconds (default 120000)." },
       timeout: { type: "number", description: "Alias of timeout_ms." },
-      run_in_background: { type: "boolean", description: "Start as a background job and return its id immediately (use JobOutput to read it)." },
+      run_in_background: { type: "boolean", description: "Submit a background job. If queued, use JobOutput or JobKill with the returned id. Do not resubmit." },
     },
     required: ["command"],
   },
@@ -84,10 +85,13 @@ export const BashTool: Tool = {
       };
     }
     if (ctx.sandbox.mode === "read-only") {
+      if (detectBackend().kind === "none") {
+        return { behavior: "deny", reason: "tool_check_deny", message: "缺少系统沙箱，无法在只读模式下执行终端命令。" };
+      }
       return {
         behavior: "ask",
         reason: "tool_check_ask",
-        message: "Sandbox is read-only: shell commands cannot modify files without approval.",
+        message: "只读模式下运行终端命令需要确认，批准后仍使用只读沙箱。",
       };
     }
     return null;
@@ -96,7 +100,17 @@ export const BashTool: Tool = {
     const command = str(input, "command");
     if (bool(input, "run_in_background", false)) {
       if (!ctx.jobs) return { content: "Background jobs are not enabled in this session.", isError: true };
-      const job = ctx.jobs.start(command, { cwd: ctx.cwd, policy: ctx.sandbox });
+      ctx.signal.throwIfAborted();
+      const job = ctx.jobs.start(command, {
+        cwd: ctx.cwd, policy: ctx.sandbox, signal: ctx.signal, checkApproval: ctx.checkApproval,
+      });
+      if (job.status === "failed") return {
+        content: job.output, isError: true, metadata: { jobId: job.id, resourceBlocked: job.resourceBlocked },
+      };
+      if (job.status === "queued") return {
+        content: "queued " + job.id + "：" + job.waitReason + "。任务尚未启动，无需重复提交，可用 JobOutput 查询或 JobKill 取消。",
+        metadata: { jobId: job.id, queued: true },
+      };
       return {
         content: "started " + job.id + " in the background. Use JobOutput with job_id=" + job.id + " to read it, JobKill to stop it.",
         metadata: { jobId: job.id },
@@ -110,6 +124,7 @@ export const BashTool: Tool = {
       signal: ctx.signal,
       policy: ctx.sandbox,
     });
+    if (result.resourceBlocked) return { content: result.stderr, isError: true, metadata: { resourceBlocked: true } };
     return { content: formatCommandResult(result), metadata: { exitCode: result.exitCode } };
   },
 };

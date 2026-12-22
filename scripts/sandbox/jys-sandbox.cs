@@ -1,14 +1,13 @@
-// jys-sandbox: Windows OS-level sandbox launcher for JYSHarness.
-//
-// AppContainer  = 文件系统/网络边界（内核强制，ACE 授权之外一律拒绝）
-// Job Object    = 资源边界（内存、进程数、随父进程终止）
-//
-// 编译：csc.exe /nologo /optimize+ /target:exe /out:jys-sandbox.exe jys-sandbox.cs
+// Windows process sandbox. Compiled with the in-box .NET Framework compiler.
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
+using System.Threading;
 
 [StructLayout(LayoutKind.Sequential)]
 struct IO_COUNTERS {
@@ -59,14 +58,6 @@ struct STARTUPINFOEX {
 }
 
 [StructLayout(LayoutKind.Sequential)]
-struct SECURITY_CAPABILITIES {
-    public IntPtr AppContainerSid;
-    public IntPtr Capabilities;
-    public uint CapabilityCount;
-    public uint Reserved;
-}
-
-[StructLayout(LayoutKind.Sequential)]
 struct PROCESS_INFORMATION {
     public IntPtr hProcess, hThread;
     public int dwProcessId, dwThreadId;
@@ -77,17 +68,34 @@ static class Native {
     public static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+    public static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attr, IntPtr value, IntPtr size, IntPtr prev, IntPtr ret);
+
+    [DllImport("kernel32.dll")]
+    public static extern void DeleteProcThreadAttributeList(IntPtr list);
+
 
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, IntPtr info, uint len);
 
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    public static extern bool CreateProcess(string app, StringBuilder cmdLine, IntPtr pa, IntPtr ta,
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool CreateProcessAsUser(IntPtr token, string app, StringBuilder cmdLine, IntPtr pa, IntPtr ta,
         bool inherit, uint flags, IntPtr env, string cwd, ref STARTUPINFOEX si, out PROCESS_INFORMATION pi);
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern uint WaitForSingleObject(IntPtr handle, uint ms);
+    public static extern uint WaitForMultipleObjects(uint count, IntPtr[] handles, bool all, uint timeout);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SidAttr { public IntPtr sid; public uint attributes; }
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool CreateRestrictedToken(IntPtr token, uint flags, uint disabled, IntPtr disable,
+        uint deleted, IntPtr delete, uint count, SidAttr[] restrict, out IntPtr restricted);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool GetExitCodeProcess(IntPtr process, out uint code);
@@ -97,24 +105,6 @@ static class Native {
 
     [DllImport("kernel32.dll")]
     public static extern IntPtr GetStdHandle(int n);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attr, IntPtr value, IntPtr size, IntPtr prev, IntPtr ret);
-
-    [DllImport("kernel32.dll")]
-    public static extern void DeleteProcThreadAttributeList(IntPtr list);
-
-    [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
-    public static extern int CreateAppContainerProfile(string name, string displayName, string description, IntPtr caps, uint capCount, out IntPtr sid);
-
-    [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
-    public static extern int DeriveAppContainerSidFromAppContainerName(string name, out IntPtr sid);
-
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    public static extern bool ConvertSidToStringSid(IntPtr sid, out IntPtr str);
 
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern bool ConvertStringSidToSid(string str, out IntPtr sid);
@@ -128,11 +118,121 @@ static class Native {
     [DllImport("kernel32.dll")]
     public static extern IntPtr GetCurrentProcess();
 
-    [DllImport("advapi32.dll")]
-    public static extern IntPtr FreeSid(IntPtr sid);
-
     [DllImport("kernel32.dll")]
     public static extern IntPtr LocalFree(IntPtr h);
+}
+
+// Restricting SIDs participate in a second access check. They do not grant a
+// user rights that their ordinary access token lacks. Never lower a file label.
+// The reserved prefix + four random components cannot be a local account SID.
+sealed class WorkspaceLease : IDisposable {
+    const string Prefix = "S-1-5-21-1247368019-270625071-";
+    const string Live = @"Global\JYSHarness-lease-";
+    readonly string root;
+    readonly EventWaitHandle alive;
+    public readonly SecurityIdentifier Id;
+    readonly bool writable;
+    const FileSystemRights Block = FileSystemRights.Write | FileSystemRights.Delete |
+        FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
+
+    public WorkspaceLease(string workspace, bool write) {
+        root = Path.GetFullPath(workspace).TrimEnd('\\');
+        if (root.Length < 4 || root[1] != ':' || root[2] != '\\')
+            throw new IOException("sandbox requires a local project directory, not a volume root");
+        writable = write;
+        byte[] bytes = Guid.NewGuid().ToByteArray();
+        Id = new SecurityIdentifier(Prefix + BitConverter.ToUInt32(bytes, 0) + "-" + BitConverter.ToUInt32(bytes, 4)
+            + "-" + BitConverter.ToUInt32(bytes, 8) + "-" + BitConverter.ToUInt32(bytes, 12));
+        bool created;
+        alive = new EventWaitHandle(false, EventResetMode.ManualReset, Live + Id.Value, out created);
+        if (!created) { alive.Dispose(); throw new IOException("lease collision"); }
+    }
+
+    static bool Stale(SecurityIdentifier id) {
+        if (!id.Value.StartsWith(Prefix, StringComparison.Ordinal) || id.Value.Split('-').Length != 10) return false;
+        // Named objects disappear even on TerminateProcess. An inaccessible
+        // marker does not prove the owner died, so never reclaim it.
+        try { using (EventWaitHandle.OpenExisting(Live + id.Value)) return false; }
+        catch (WaitHandleCannotBeOpenedException) { return true; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    // Avoid following junctions in the administrative paths we modify.
+    static bool DirectoryPresent(string path, bool create, bool cleanup = false) {
+        FileAttributes attr;
+        try { attr = File.GetAttributes(path); }
+        catch (FileNotFoundException) {
+            if (!create) return false;
+            Directory.CreateDirectory(path);
+            attr = File.GetAttributes(path);
+        }
+        catch (DirectoryNotFoundException) {
+            if (!create) return false;
+            throw;
+        }
+        if ((attr & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+        {
+            if (cleanup) return false; // never follow a redirected target during rollback
+            throw new IOException("unsafe sandbox directory: " + path);
+        }
+        return true;
+    }
+
+    void Update(string path, AccessControlType? grant) {
+        var acl = Directory.GetAccessControl(path, AccessControlSections.Access);
+        bool changed = false;
+        foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier))) {
+            var sid = (SecurityIdentifier)rule.IdentityReference;
+            if (sid.Equals(Id) || Stale(sid)) {
+                acl.RemoveAccessRuleSpecific(rule);
+                changed = true;
+            }
+        }
+        if (grant.HasValue) {
+            var rights = grant == AccessControlType.Allow ? FileSystemRights.Modify : Block;
+            acl.AddAccessRule(new FileSystemAccessRule(Id, rights, InheritanceFlags.ContainerInherit |
+                InheritanceFlags.ObjectInherit, PropagationFlags.None, grant.Value));
+            changed = true;
+        }
+        if (!changed) return;
+        Directory.SetAccessControl(path, acl);
+        var actual = Directory.GetAccessControl(path, AccessControlSections.Access);
+        foreach (FileSystemAccessRule rule in actual.GetAccessRules(true, false, typeof(SecurityIdentifier))) {
+            if (!rule.IdentityReference.Equals(Id)) continue;
+            if (grant == rule.AccessControlType) return;
+            throw new IOException("unexpected workspace ACL after update: " + path);
+        }
+        if (grant.HasValue) throw new IOException("workspace ACL grant failed: " + path);
+    }
+
+    // Serialize ACL read/modify/write only. Commands themselves run in parallel.
+    // Keep the lock common to nested worktrees since inheritance crosses roots.
+    public void Change(bool acquire) {
+        using (var gate = new Mutex(false, @"Global\JYSHarness-workspace-acl-v1")) {
+            try { if (!gate.WaitOne(30000)) throw new TimeoutException("workspace ACL lock"); }
+            catch (AbandonedMutexException) { /* lock acquired after a crash */ }
+            try {
+                if (!DirectoryPresent(root, false)) throw new IOException("workspace missing");
+                bool write = acquire && writable;
+                string config = Path.Combine(root, ".harness");
+                string local = Path.Combine(root, ".jysharness");
+                string temp = Path.Combine(config, "tmp");
+                // Install guards before allowing writes. Revoke root first.
+                if (!acquire) Update(root, null);
+                if (DirectoryPresent(config, write, !acquire)) {
+                    Update(config, write ? AccessControlType.Deny : (AccessControlType?)null);
+                    if (DirectoryPresent(temp, write, !acquire)) Update(temp, write ? AccessControlType.Allow : (AccessControlType?)null);
+                }
+                if (DirectoryPresent(local, write, !acquire)) Update(local, write ? AccessControlType.Deny : (AccessControlType?)null);
+                if (acquire) Update(root, writable ? AccessControlType.Allow : AccessControlType.Deny);
+            } finally { gate.ReleaseMutex(); }
+        }
+    }
+
+    public void Dispose() {
+        try { Change(false); }
+        finally { alive.Dispose(); }
+    }
 }
 
 static class Program {
@@ -141,155 +241,134 @@ static class Program {
     const uint JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008;
     const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
     const int JobObjectExtendedLimitInformation = 9;
-    const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
-    const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
-    const int STARTF_USESTDHANDLES = 0x00000100;
-    const uint INFINITE = 0xFFFFFFFF;
+    const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000, CREATE_NO_WINDOW = 0x08000000;
+    const uint DISABLE_MAX_PRIVILEGE = 1, WRITE_RESTRICTED = 8;
 
     static int Main(string[] args) {
-        int memoryMb = 0;
-        int maxProcs = 0;
-        string container = null;
-        string cwd = null;
-        bool printSid = false;
-        bool lowIntegrity = false;
-        List<string> cmd = new List<string>();
-
-        for (int i = 0; i < args.Length; i++) {
-            string a = args[i];
-            if (a == "--") { for (int j = i + 1; j < args.Length; j++) cmd.Add(args[j]); break; }
-            else if (a == "--memory") memoryMb = int.Parse(args[++i]);
-            else if (a == "--procs") maxProcs = int.Parse(args[++i]);
-            else if (a == "--container") container = args[++i];
-            else if (a == "--cwd") cwd = args[++i];
-            else if (a == "--print-sid") printSid = true;
-            else if (a == "--low-integrity") lowIntegrity = true;
-            else { Console.Error.WriteLine("jys-sandbox: unknown option " + a); return 2; }
-        }
-
-        if (container != null) {
-            IntPtr sid;
-            int rc = Native.CreateAppContainerProfile(container, container, "JYSHarness sandbox", IntPtr.Zero, 0, out sid);
-            // ERROR_ALREADY_EXISTS (183) is fine: derive the existing SID instead.
-            if (rc != 0) {
-                if (Native.DeriveAppContainerSidFromAppContainerName(container, out sid) != 0) {
-                    Console.Error.WriteLine("jys-sandbox: AppContainer unavailable (0x" + rc.ToString("X8") + ")");
-                    return 3;
+        try {
+            if (args.Length == 2 && args[0] == "--sweep") {
+                using (new WorkspaceLease(args[1], false)) { }
+                return 0;
+            }
+            int memory = 0, procs = 0, parentPid = 0;
+            string root = null, cwd = null, mode = null;
+            int i = 0;
+            while (i < args.Length && args[i] != "--") {
+                string option = args[i++], value = args[i++];
+                switch (option) {
+                    case "--memory": memory = int.Parse(value); break;
+                    case "--procs": procs = int.Parse(value); break;
+                    case "--parent": parentPid = int.Parse(value); break;
+                    case "--workspace": root = value; break;
+                    case "--cwd": cwd = value; break;
+                    case "--mode": mode = value; break;
+                    default: throw new ArgumentException("unknown option " + option);
                 }
             }
-            IntPtr str;
-            Native.ConvertSidToStringSid(sid, out str);
-            string sidStr = Marshal.PtrToStringUni(str);
-            Native.LocalFree(str);
-            if (printSid) { Console.Out.WriteLine(sidStr); return 0; }
-            if (cmd.Count == 0) return 0;
-            return RunInContainer(cmd, cwd, sid, memoryMb, maxProcs);
+            if (++i >= args.Length || memory <= 0 || procs <= 0 || cwd == null || root == null ||
+                (mode != "workspace-write" && mode != "read-only")) throw new ArgumentException("invalid sandbox plan");
+            IntPtr parent = Native.OpenProcess(0x100000 /* SYNCHRONIZE */, false, parentPid);
+            if (parent == IntPtr.Zero) throw new Win32Exception();
+            try {
+                using (var lease = new WorkspaceLease(root, mode == "workspace-write")) {
+                    lease.Change(true);
+                    return Run(new List<string>(args).GetRange(i, args.Length - i), cwd, lease.Id, parent, memory, procs);
+                }
+            } finally { Native.CloseHandle(parent); }
+        } catch (Exception e) {
+            Console.Error.WriteLine("jys-sandbox: " + e.Message);
+            return 125;
         }
-
-        if (printSid) return 0;
-        if (cmd.Count == 0) { Console.Error.WriteLine("jys-sandbox: no command"); return 2; }
-        if (lowIntegrity) {
-            int lowered = LowerIntegrity();
-            if (lowered != 0) return lowered;
-        }
-        return RunPlain(cmd, cwd, memoryMb, maxProcs);
     }
 
-    /// <summary>
-    /// Drop this process to Low integrity. Lowering your own token needs no
-    /// privilege, and every child inherits it: reads still work everywhere,
-    /// writes are then limited by the kernel to Low-integrity objects.
-    /// </summary>
-    static int LowerIntegrity() {
-        IntPtr sid;
-        if (!Native.ConvertStringSidToSid("S-1-16-4096", out sid)) {
-            Console.Error.WriteLine("jys-sandbox: bad integrity SID");
-            return 4;
+    static IntPtr RestrictedToken(SecurityIdentifier id) {
+        IntPtr source, token = IntPtr.Zero;
+        if (!Native.OpenProcessToken(Native.GetCurrentProcess(), 0x8b, out source)) throw new Win32Exception();
+        // World and Restricted Code are required for Windows runtime objects.
+        // Locations already writable to these groups may also be writable.
+        string[] ids = { id.Value, "S-1-1-0", "S-1-5-12" };
+        var groups = new Native.SidAttr[ids.Length];
+        try {
+            for (int i = 0; i < groups.Length; i++)
+                if (!Native.ConvertStringSidToSid(ids[i], out groups[i].sid)) throw new Win32Exception();
+            if (!Native.CreateRestrictedToken(source, WRITE_RESTRICTED | DISABLE_MAX_PRIVILEGE, 0, IntPtr.Zero,
+                0, IntPtr.Zero, (uint)groups.Length, groups, out token)) throw new Win32Exception();
+
+            // New kernel objects need access for BOTH passes of the check.
+            var acl = new RawAcl(2, 3);
+            using (var user = WindowsIdentity.GetCurrent()) {
+                foreach (var sid in new[] { id, user.User, new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null) })
+                    acl.InsertAce(acl.Count, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed,
+                        0x10000000 /* GENERIC_ALL */, sid, false, null));
+            }
+            byte[] data = new byte[acl.BinaryLength];
+            acl.GetBinaryForm(data, 0);
+            IntPtr buffer = Marshal.AllocHGlobal(IntPtr.Size + data.Length);
+            try {
+                IntPtr dacl = IntPtr.Add(buffer, IntPtr.Size);
+                Marshal.WriteIntPtr(buffer, dacl);
+                Marshal.Copy(data, 0, dacl, data.Length);
+                if (!Native.SetTokenInformation(token, 6 /* TokenDefaultDacl */, buffer, (uint)IntPtr.Size))
+                    throw new Win32Exception();
+            } finally { Marshal.FreeHGlobal(buffer); }
+            return token;
+        } catch {
+            if (token != IntPtr.Zero) Native.CloseHandle(token);
+            throw;
+        } finally {
+            Native.CloseHandle(source);
+            foreach (var group in groups) if (group.sid != IntPtr.Zero) Native.LocalFree(group.sid);
         }
-        // TOKEN_MANDATORY_LABEL { SID_AND_ATTRIBUTES Label; }
-        IntPtr label = Marshal.AllocHGlobal(IntPtr.Size + 8);
-        Marshal.WriteIntPtr(label, 0, sid);
-        Marshal.WriteInt32(label, IntPtr.Size, 0x00000020); // SE_GROUP_INTEGRITY
-        IntPtr token;
-        if (!Native.OpenProcessToken(Native.GetCurrentProcess(), 0xF01FF, out token)) {
-            Console.Error.WriteLine("jys-sandbox: OpenProcessToken failed (" + Marshal.GetLastWin32Error() + ")");
-            return 4;
-        }
-        bool ok = Native.SetTokenInformation(token, 25 /* TokenIntegrityLevel */, label, (uint)(IntPtr.Size + 8));
-        Native.CloseHandle(token);
-        Marshal.FreeHGlobal(label);
-        if (!ok) {
-            Console.Error.WriteLine("jys-sandbox: cannot lower integrity (" + Marshal.GetLastWin32Error() + ")");
-            return 4;
-        }
-        return 0;
     }
 
-    static int RunPlain(List<string> cmd, string cwd, int memoryMb, int maxProcs) {
-        STARTUPINFOEX si = MakeStartupInfo();
-        PROCESS_INFORMATION pi;
-        IntPtr job = CreateLimitedJob(memoryMb, maxProcs);
-        StringBuilder line = Quote(cmd);
-        if (!Native.CreateProcess(null, line, IntPtr.Zero, IntPtr.Zero, true, EXTENDED_STARTUPINFO_PRESENT, IntPtr.Zero, cwd, ref si, out pi)) {
-            Console.Error.WriteLine("jys-sandbox: CreateProcess failed (" + Marshal.GetLastWin32Error() + ")");
-            return 1;
-        }
-        if (job != IntPtr.Zero) Native.AssignProcessToJobObject(job, pi.hProcess);
-        return Wait(pi);
-    }
-
-    static int RunInContainer(List<string> cmd, string cwd, IntPtr appContainerSid, int memoryMb, int maxProcs) {
-        STARTUPINFOEX si = MakeStartupInfo();
-        int size = IntPtr.Size == 8 ? 48 : 28;
-        IntPtr attrSize = IntPtr.Zero;
-        Native.InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attrSize);
-        IntPtr attrList = Marshal.AllocHGlobal(attrSize);
-        if (!Native.InitializeProcThreadAttributeList(attrList, 1, 0, ref attrSize)) {
-            Console.Error.WriteLine("jys-sandbox: InitializeProcThreadAttributeList failed");
-            return 1;
-        }
-        SECURITY_CAPABILITIES caps = new SECURITY_CAPABILITIES();
-        caps.AppContainerSid = appContainerSid;
-        caps.Capabilities = IntPtr.Zero;
-        caps.CapabilityCount = 0;
-        caps.Reserved = 0;
-        IntPtr capsPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(SECURITY_CAPABILITIES)));
-        Marshal.StructureToPtr(caps, capsPtr, false);
-        // PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x00020009
-        IntPtr attr = (IntPtr)0x00020009;
-        if (!Native.UpdateProcThreadAttribute(attrList, 0, attr, capsPtr, (IntPtr)Marshal.SizeOf(typeof(SECURITY_CAPABILITIES)), IntPtr.Zero, IntPtr.Zero)) {
-            Console.Error.WriteLine("jys-sandbox: UpdateProcThreadAttribute failed (" + Marshal.GetLastWin32Error() + ")");
-            return 1;
-        }
-        si.lpAttributeList = attrList;
-
-        PROCESS_INFORMATION pi;
-        IntPtr job = CreateLimitedJob(memoryMb, maxProcs);
-        StringBuilder line = Quote(cmd);
-        bool ok = Native.CreateProcess(null, line, IntPtr.Zero, IntPtr.Zero, true,
-            EXTENDED_STARTUPINFO_PRESENT, IntPtr.Zero, cwd, ref si, out pi);
-        if (!ok) {
-            Console.Error.WriteLine("jys-sandbox: CreateProcess(AppContainer) failed (" + Marshal.GetLastWin32Error() + ")");
-            return 1;
-        }
-        if (job != IntPtr.Zero) Native.AssignProcessToJobObject(job, pi.hProcess);
-        return Wait(pi);
-    }
-
-    static STARTUPINFOEX MakeStartupInfo() {
-        STARTUPINFOEX si = new STARTUPINFOEX();
-        si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
-        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    static int Run(List<string> cmd, string cwd, SecurityIdentifier id, IntPtr parent, int memory, int procs) {
+        var si = new STARTUPINFOEX();
+        si.StartupInfo.cb = Marshal.SizeOf(si);
+        si.StartupInfo.dwFlags = 0x100; // STARTF_USESTDHANDLES
         si.StartupInfo.hStdInput = Native.GetStdHandle(-10);
         si.StartupInfo.hStdOutput = Native.GetStdHandle(-11);
         si.StartupInfo.hStdError = Native.GetStdHandle(-12);
-        return si;
+        var pi = new PROCESS_INFORMATION();
+        IntPtr token = RestrictedToken(id);
+        IntPtr job = IntPtr.Zero;
+        try {
+            job = CreateLimitedJob(memory, procs);
+            // Bind the job atomically at creation. Killing a launcher between
+            // CreateProcess(CREATE_SUSPENDED) and AssignProcess leaks a process.
+            IntPtr bytes = IntPtr.Zero;
+            Native.InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref bytes);
+            IntPtr list = Marshal.AllocHGlobal(bytes);
+            IntPtr jobPtr = Marshal.AllocHGlobal(IntPtr.Size);
+            try {
+                Marshal.WriteIntPtr(jobPtr, job);
+                if (!Native.InitializeProcThreadAttributeList(list, 1, 0, ref bytes)) throw new Win32Exception();
+                si.lpAttributeList = list;
+                if (!Native.UpdateProcThreadAttribute(list, 0, (IntPtr)0x2000D /* PROC_THREAD_ATTRIBUTE_JOB_LIST */,
+                    jobPtr, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
+                if (!Native.CreateProcessAsUser(token, null, Quote(cmd), IntPtr.Zero, IntPtr.Zero, true,
+                    EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, IntPtr.Zero, cwd, ref si, out pi))
+                    throw new Win32Exception();
+            } finally {
+                if (si.lpAttributeList != IntPtr.Zero) Native.DeleteProcThreadAttributeList(list);
+                Marshal.FreeHGlobal(jobPtr);
+                Marshal.FreeHGlobal(list);
+            }
+            uint result = Native.WaitForMultipleObjects(2, new[] { pi.hProcess, parent }, false, uint.MaxValue);
+            if (result == 1) return 125; // Harness exited: close job before releasing ACLs
+            uint code;
+            if (result != 0 || !Native.GetExitCodeProcess(pi.hProcess, out code)) throw new Win32Exception();
+            return (int)code;
+        } finally {
+            if (job != IntPtr.Zero) Native.CloseHandle(job);
+            if (pi.hThread != IntPtr.Zero) Native.CloseHandle(pi.hThread);
+            if (pi.hProcess != IntPtr.Zero) Native.CloseHandle(pi.hProcess);
+            Native.CloseHandle(token);
+        }
     }
 
     static IntPtr CreateLimitedJob(int memoryMb, int maxProcs) {
-        if (memoryMb <= 0 && maxProcs <= 0) return IntPtr.Zero;
         IntPtr job = Native.CreateJobObject(IntPtr.Zero, null);
-        if (job == IntPtr.Zero) return IntPtr.Zero;
+        if (job == IntPtr.Zero) throw new Win32Exception();
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
         uint flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if (memoryMb > 0) {
@@ -307,17 +386,8 @@ static class Program {
         Marshal.StructureToPtr(info, ptr, false);
         bool ok = Native.SetInformationJobObject(job, JobObjectExtendedLimitInformation, ptr, (uint)len);
         Marshal.FreeHGlobal(ptr);
-        if (!ok) { Console.Error.WriteLine("jys-sandbox: SetInformationJobObject failed"); return IntPtr.Zero; }
+        if (!ok) { Native.CloseHandle(job); throw new IOException("SetInformationJobObject failed"); }
         return job;
-    }
-
-    static int Wait(PROCESS_INFORMATION pi) {
-        Native.WaitForSingleObject(pi.hProcess, INFINITE);
-        uint code;
-        Native.GetExitCodeProcess(pi.hProcess, out code);
-        Native.CloseHandle(pi.hThread);
-        Native.CloseHandle(pi.hProcess);
-        return (int)code;
     }
 
     static StringBuilder Quote(List<string> cmd) {

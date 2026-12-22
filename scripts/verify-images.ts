@@ -1,9 +1,8 @@
 /** 图片输入验证：消息构造、两种 provider 的 wire 格式、落盘与恢复。 */
-import { mkdtempSync, readFileSync } from "node:fs";
-import os from "node:os";
+import { readFileSync } from "node:fs";
+import { testWorkspace } from "./testWorkspace.ts";
 import path from "node:path";
 import { Session } from "../src/core/session.ts";
-import { MockProvider } from "../src/providers/mock.ts";
 import { emptyRuleSet } from "../src/permissions/rules.ts";
 import { Logger } from "../src/util/log.ts";
 import { SessionStore } from "../src/session/store.ts";
@@ -20,7 +19,7 @@ const check = (name: string, ok: boolean, detail = "") => {
 
 // 1x1 PNG（真实字节，不是占位符）
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-const root = mkdtempSync(path.join(os.tmpdir(), "jys-img-"));
+const root = testWorkspace("img");
 const store = new SessionStore(path.join(root, ".harness", "sessions"));
 const captured: { messages: unknown[] }[] = [];
 const provider = {

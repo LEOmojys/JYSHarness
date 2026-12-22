@@ -4,21 +4,25 @@
  *
  * Security: loopback bind, Origin check, workspace-contained file API.
  */
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import { HttpError, json, readJson, serveStatic, text } from "./http.ts";
+import { TurnQueue, type TurnTicket } from "./turnQueue.ts";
 import { readFile, readdir, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import type { Session } from "../core/session.ts";
 import type { ApprovalOutcome, HarnessEvent } from "../core/query.ts";
-import type { PermissionDecision } from "../permissions/engine.ts";
+import { ordinaryPrompt, isApprovalPolicy, isPermissionMode, type PermissionDecision } from "../permissions/engine.ts";
 import { formatRule } from "../permissions/rules.ts";
-import { realResolve, isInside, sandboxEnforcement } from "../sandbox/paths.ts";
+import { realResolve, isInside, sandboxEnforcement, isSandboxMode } from "../sandbox/paths.ts";
+import { protectedRead } from "../sandbox/readPolicy.ts";
+import { redactSecrets } from "../util/redact.ts";
 import { loadSettings } from "../core/config.ts";
 import { isValidRule, readRuleArrays, writeRuleArrays, type RuleArrays } from "../core/ruleStore.ts";
 import { describeHooks } from "../hooks/hooks.ts";
-import { describeConfig, readAppConfig, resolveApiKey, saveAppConfig, type ConfigPatch, type McpServerView } from "../core/configStore.ts";
+import { describeConfig, discoveryKey, readAppConfig, resolveApiKey, saveAppConfig, validateBudgetSettings, type ConfigPatch, type McpServerView, type ProviderName } from "../core/configStore.ts";
 import type { ModelProvider } from "../providers/types.ts";
+import { CatalogError, ModelCatalog, modelsEndpoint } from "../providers/modelCatalog.ts";
 import type { Tool } from "../tools/types.ts";
 import { inspectPlugins, loadPlugins, setPluginEnabled } from "../plugins/loader.ts";
 import { shutdownHost, shutdownHosts } from "../plugins/host/client.ts";
@@ -70,6 +74,7 @@ export interface ServerOptions {
   providerId: string;
   providerNote?: string;
   autoApprove?: boolean;
+  maxConcurrentTurns?: number;
   /** Build a provider from saved config (hot swap from the settings UI). */
   buildProvider?: (cfg: {
     provider: string; model: string; baseUrl?: string; apiKeyEnv?: string; reasoningEffort?: string;
@@ -87,22 +92,20 @@ export interface RunningServer {
   close: () => Promise<void>;
 }
 
-/**
- * 带 HTTP 状态码的错误：catch 里据此回不同状态码。
- * 以前所有客户端错误（坏 JSON、超限、坏 URL）都统一变成 500 + "internal error"，
-/** 权限模式与沙箱模式的合法取值：模式是安全边界，不能接受任意字符串。 */
-const PERMISSION_MODES = new Set(["default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto"]);
-const SANDBOX_MODES = new Set(["read-only", "workspace-write", "danger-full-access"]);
 const REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max"]);
 
 interface PendingApproval {
   resolve: (outcome: ApprovalOutcome) => void;
   timer: NodeJS.Timeout;
+  sequence: number;
+  event: { type: "permission_request"; id: string; sessionId: string; toolName: string;
+    input: Record<string, unknown>; decision: PermissionDecision; origin?: "subagent" };
 }
 
 interface Hosted {
   session: Session;
   running: boolean;
+  queued: boolean;
   compacting?: boolean;
   abort: AbortController | null;
   pending: Map<string, PendingApproval>;
@@ -116,11 +119,15 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
   const port = opts.port ?? 4317;
 
   const clients = new Set<ServerResponse>();
+  const catalog = new ModelCatalog();
   const sessions = new Map<string, Hosted>();
+  const turns = new TurnQueue(opts.maxConcurrentTurns);
+  let closing = false;
   let activeId = "";
   let approvalSeq = 0;
   let sessionActionPending = false;
   let deletingSessionId: string | undefined;
+  let removingWorktree: string | undefined;
   /**
    * 自己的 origin / Host 白名单，listen 之后才知道真实端口。
    *
@@ -146,10 +153,27 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
     return loading;
   }
 
+  // A new tab for an existing project must follow that project's live endpoint,
+  // even when the session factory was created before a settings change.
+  const liveModels = new Map<string, { provider: ModelProvider; model: string }>();
   async function register(session: Session): Promise<Hosted> {
+    const live = liveModels.get(session.workspaceRoot);
+    if (live) session.setProvider(live.provider, live.model);
     session.applyPlugins(await pluginsFor(session.workspaceRoot));
-    const hosted: Hosted = { session, running: false, abort: null, pending: new Map(), changes: [] };
+    const hosted: Hosted = { session, running: false, queued: false, abort: null, pending: new Map(), changes: [] };
     sessions.set(session.sessionId, hosted);
+    // Job transitions also happen between model turns. Coalesce bursts on shutdown.
+    let scheduled = false;
+    session.jobs.onChange = () => {
+      if (closing || scheduled) return;
+      scheduled = true;
+      setImmediate(() => {
+        scheduled = false;
+        if (!closing && sessions.get(session.sessionId) === hosted) {
+          broadcast({ type: "jobs", sessionId: session.sessionId, jobs: jobsFor(session) });
+        }
+      });
+    };
     session.setApprover((req) => askApproval(hosted, req));
     if (!activeId) activeId = session.sessionId;
     return hosted;
@@ -171,7 +195,7 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
 
   // 流式增量按帧合并：一轮可能上万个 delta，逐个广播会把 SSE 与浏览器主线程压满
   // （表现为界面卡顿甚至无响应）。同类增量攒到下一次 tick 再发，事件语义不变。
-  let pendingDelta: { type: string; text: string } | null = null;
+  let pendingDelta: { type: string; sessionId: string; text: string } | null = null;
   let deltaTimer: ReturnType<typeof setTimeout> | null = null;
   function flushDelta(): void {
     if (deltaTimer) { clearTimeout(deltaTimer); deltaTimer = null; }
@@ -182,9 +206,9 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
   function broadcast(event: unknown): void {
     const kind = (event as { type?: string }).type;
     if (kind === "text_delta" || kind === "thinking_delta") {
-      const text = String((event as { text?: string }).text ?? "");
-      if (pendingDelta && pendingDelta.type !== kind) flushDelta();
-      pendingDelta = { type: kind, text: (pendingDelta?.text ?? "") + text };
+      const { sessionId, text } = event as { sessionId: string; text: string };
+      if (pendingDelta && (pendingDelta.type !== kind || pendingDelta.sessionId !== sessionId)) flushDelta();
+      pendingDelta = { type: kind, sessionId, text: (pendingDelta?.text ?? "") + text };
       if (!deltaTimer) deltaTimer = setTimeout(flushDelta, 50);
       return;
     }
@@ -198,28 +222,40 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
     return t === "新会话" ? path.basename(s.workspaceRoot) + "（未开始）" : t;
   }
 
+  async function storedSessions(h: Hosted) {
+    return isRemoving(h) ? [] : h.session.store.list().catch(() => []);
+  }
+
   async function buildState(h: Hosted) {
+    return snapshot(h, await storedSessions(h));
+  }
+
+  function snapshot(h: Hosted, stored: Awaited<ReturnType<typeof storedSessions>>) {
     const s = h.session;
-    const stored = await s.store.list().catch(() => []);
     const live = [...sessions.values()].map((x) => ({
       id: x.session.sessionId,
       title: displayTitle(x.session),
       createdAt: "",
       running: x.running,
+      queued: x.queued,
     }));
     const merged = [...live];
     for (const rec of stored) {
       if (!merged.some((m) => m.id === rec.id)) {
-        merged.push({ id: rec.id, title: rec.preview || "(empty)", createdAt: rec.createdAt, running: false });
+        merged.push({ id: rec.id, title: rec.preview || "(empty)", createdAt: rec.createdAt, running: false, queued: false });
       }
     }
     return {
       sessionId: s.sessionId,
       activeSession: activeId,
-      provider: opts.providerId,
+      provider: s.provider.id,
       providerNote: opts.providerNote ?? "",
       model: s.model,
       mode: s.mode,
+      approvalPolicy: s.approvalPolicy,
+      autoApproveEdits: s.autoApproveEdits,
+      permissionHistory: s.approvals.history,
+      sessionGrants: s.approvals.size,
       agentMode: s.agentMode,
       sandbox: s.sandboxMode,
       // 模式只是"我想要什么"，这里给的是"实际有什么"：
@@ -234,10 +270,12 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       cost: s.cost(),
       contextTokens: s.contextTokens(),
       contextWindow: s.contextWindow,
+      contextTrigger: s.compaction.softLimit,
       contextUsage: s.contextUsage(),
       context: s.contextBreakdown(),
       cache: s.cost(),
       running: h.running,
+      queued: h.queued,
       hooks: describeHooks(s.hooks),
       // 技能/插件的问题必须可见：静默跳过会让人以为配置生效了
       skillWarnings: s.skillWarnings,
@@ -262,11 +300,12 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
   function jobsFor(s: Session) {
     return s.jobs.list().map((j) => ({
       id: j.id,
-      command: j.command,
+      command: redactSecrets(j.command),
       status: j.status,
+      waitReason: j.waitReason,
       startedAt: j.startedAt,
       exitCode: j.exitCode,
-      outputTail: j.output.slice(-4000),
+      outputTail: redactSecrets(j.output).slice(-4000),
     }));
   }
 
@@ -295,14 +334,17 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
   }
 
   function configPayload(h: Hosted) {
-    const cfg = describeConfig(h.session.workspaceRoot, {
+    const cfg = describeConfig(h.session.workspaceRoot, h.session.provider.id === "unconfigured" ? undefined : {
       provider: h.session.provider.id,
       model: h.session.model,
     });
     return {
       ...cfg,
+      model: { ...cfg.model, contextWindow: h.session.contextWindow, windowOverride: h.session.windowOverride,
+        trigger: h.session.compaction.softLimit, target: h.session.compaction.targetTokens },
       active: { provider: h.session.provider.id, model: h.session.model },
       workspace: h.session.workspaceRoot,
+      session: h.session.sessionId,
       // 插件面板清单：UI 据此在侧栏加按钮，并动态 import() 插件自己的浏览器侧资产。
       // 这里只给"有什么"，不含任何插件代码 —— 代码走 /plugin-assets/<id>/index.js。
       panels: panelsOf(h.session.workspaceRoot),
@@ -318,25 +360,39 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       origin?: "subagent";
     },
   ): Promise<ApprovalOutcome> {
-    if (deletingSessionId === h.session.sessionId) return Promise.resolve("deny");
-    if (opts.autoApprove) return Promise.resolve("allow");
+    if (closing || h.abort?.signal.aborted || deletingSessionId === h.session.sessionId) return Promise.resolve("deny");
+    if (opts.autoApprove && ordinaryPrompt(request.decision)) return Promise.resolve("allow");
     const id = "perm_" + ++approvalSeq;
     return new Promise<ApprovalOutcome>((resolve) => {
       const timer = setTimeout(() => {
-        if (h.pending.delete(id)) resolve("deny");
+        resolveApproval(h, id, "deny");
       }, APPROVAL_TIMEOUT_MS);
-      h.pending.set(id, { resolve, timer });
-      broadcast({
-        type: "permission_request",
-        sessionId: h.session.sessionId,
-        id,
-        toolName: request.toolName,
-        input: request.input,
-        decision: request.decision,
-        // 子 Agent 的审批必须能看出来源，否则用户不知道自己在替谁批准
-        origin: request.origin,
-      });
+      const event: PendingApproval["event"] = { ...request, type: "permission_request", sessionId: h.session.sessionId, id };
+      h.pending.set(id, { resolve, timer, sequence: approvalSeq, event });
+      broadcast(event);
     });
+  }
+
+  function resolveApproval(h: Hosted, id: string, decision: ApprovalOutcome) {
+    const pending = h.pending.get(id);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    h.pending.delete(id);
+    pending.resolve(decision);
+    broadcast({ type: "permission_resolved", sessionId: h.session.sessionId, id, decision });
+  }
+
+  function denyPending(h: Hosted) {
+    for (const id of h.pending.keys()) resolveApproval(h, id, "deny");
+  }
+
+  function cancelTurn(h: Hosted) {
+    h.abort?.abort();
+    denyPending(h);
+  }
+
+  function isRemoving(h: Hosted) {
+    return removingWorktree !== undefined && isInside(removingWorktree, h.session.workspaceRoot);
   }
 
   /** Activate (or create) the session bound to a workspace path. */
@@ -357,16 +413,21 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
 
   async function runTurn(
     h: Hosted,
+    controller: AbortController,
+    ticket: TurnTicket,
     text: string,
     images?: { mediaType: string; data: string; name?: string }[],
   ): Promise<void> {
-    if (h.running) return;
     h.running = true;
-    const controller = new AbortController();
+    h.queued = ticket.queued;
     h.abort = controller;
     const sessionId = h.session.sessionId;
-    broadcast({ type: "turn_start", sessionId });
+    if (h.queued) broadcast({ type: "turn_queued", sessionId });
+    const acquired = await ticket.ready;
+    h.queued = false;
     try {
+      if (!acquired || controller.signal.aborted || closing) return;
+      broadcast({ type: "turn_start", sessionId });
       // 旁路：子 Agent 的进度在运行中就能到前端，不必等这一轮结束。
       const live = (ev: unknown) => broadcast({ ...(ev as Record<string, unknown>), sessionId });
       for await (const ev of h.session.send(text, controller.signal, images, live)) {
@@ -392,14 +453,13 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         text: "turn failed: " + (err instanceof Error ? err.message : String(err)),
       });
     } finally {
-      for (const [id, p] of h.pending) {
-        clearTimeout(p.timer);
-        p.resolve("deny");
-        h.pending.delete(id);
-      }
+      if (acquired) turns.release();
+      for (const id of h.pending.keys()) resolveApproval(h, id, "deny");
+      // 读完磁盘后再允许此会话接单，避免上一回合的结束事件晚于下一回合的开始事件。
+      const stored = await storedSessions(h);
       h.running = false;
       h.abort = null;
-      broadcast({ type: "turn_end", sessionId, state: await buildState(h) });
+      broadcast({ type: "turn_end", sessionId, state: snapshot(h, stored) });
     }
   }
 
@@ -454,7 +514,11 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
           clearInterval(keepAlive);
           clients.delete(res);
         });
-        res.write("data: " + JSON.stringify({ type: "state", state: await buildState(current()) }) + "\n\n");
+        const state = await buildState(current());
+        // 刷新或断线重连时同步所有待处理审批，包括非当前会话。只发给新连接。
+        const pendingApprovals = [...sessions.values()].flatMap(h => [...h.pending.values()])
+          .sort((a, b) => a.sequence - b.sequence).map(p => p.event);
+        res.write("data: " + JSON.stringify({ type: "state", state, pendingApprovals }) + "\n\n");
         return;
       }
 
@@ -478,10 +542,15 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         if (!text && !images.length) return json(res, 400, { error: "empty message" });
         const h = body.session ? sessions.get(body.session) : current();
         if (!h) return json(res, 404, { error: "no such session" });
-        if (deletingSessionId === h.session.sessionId) return json(res, 409, { error: "会话正在删除" });
+        if (closing) return json(res, 503, { error: "服务正在关闭" });
+        if (deletingSessionId === h.session.sessionId || isRemoving(h)) return json(res, 409, { error: "会话或工作树正在删除" });
         if (h.running || h.compacting) return json(res, 409, { error: "会话正在运行或压缩" });
-        json(res, 202, { ok: true });
-        void runTurn(h, text, images);
+        const controller = new AbortController();
+        const bytes = images.reduce((n, img) => n + Buffer.byteLength(img.data) + Buffer.byteLength(img.name ?? ""), Buffer.byteLength(text));
+        const ticket = turns.reserve(controller.signal, bytes);
+        if (!ticket) return json(res, 429, { error: "任务队列已满，请稍后重试" });
+        void runTurn(h, controller, ticket, text, images).catch(err => logger.error(String(err)));
+        json(res, 202, { ok: true, queued: ticket.queued });
         return;
       }
 
@@ -541,16 +610,12 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
               return json(res, 400, { error: "不能删除最后一个会话" });
             }
             if (live) {
-              live.abort?.abort();
-              for (const [id, pending] of live.pending) {
-                clearTimeout(pending.timer);
-                pending.resolve("deny");
-                live.pending.delete(id);
-              }
+              cancelTurn(live);
               for (const deadline = Date.now() + 5000; live.running && Date.now() < deadline; ) {
                 await new Promise((resolve) => setTimeout(resolve, 10));
               }
               if (live.running) return json(res, 409, { error: "会话仍在停止，请稍后重试" });
+              await live.session.jobs.killAll();
               await live.session.flushPersist();
               if (sessions.size === 1 && opts.makeSession) {
                 const fresh = await opts.makeSession(undefined);
@@ -560,10 +625,7 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
             }
             const removed = await store.remove(body.id);
             if (!live && !removed) return json(res, 404, { error: "会话不存在" });
-            if (live) {
-              live.session.jobs.killAll();
-              sessions.delete(body.id);
-            }
+            if (live) sessions.delete(body.id);
             if (!sessions.has(activeId)) activeId = current().session.sessionId;
             return json(res, 200, await buildState(current()));
           }
@@ -579,12 +641,9 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         for (const h of sessions.values()) {
           const p = body.id ? h.pending.get(body.id) : undefined;
           if (!p || !body.id) continue;
-          clearTimeout(p.timer);
-          h.pending.delete(body.id);
           const decision: ApprovalOutcome =
-            body.decision === "allow" || body.decision === "always" ? body.decision : "deny";
-          p.resolve(decision);
-          broadcast({ type: "permission_resolved", sessionId: h.session.sessionId, id: body.id, decision });
+            body.decision === "allow" || body.decision === "task" || body.decision === "always" ? body.decision : "deny";
+          resolveApproval(h, body.id, decision);
           return json(res, 200, { ok: true });
         }
         return json(res, 404, { error: "no such approval" });
@@ -593,13 +652,16 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       if (route === "/api/cancel" && req.method === "POST") {
         const body = (await readJson(req)) as { session?: string };
         const h = body.session ? sessions.get(body.session) : current();
-        h?.abort?.abort();
+        if (h) cancelTurn(h);
         return json(res, 200, { ok: true });
       }
 
       if (route === "/api/settings" && req.method === "POST") {
         const body = (await readJson(req)) as {
           mode?: string;
+          approvalPolicy?: "ask" | "never";
+          autoApproveEdits?: boolean;
+          revoke?: boolean;
           sandbox?: string;
           agentMode?: string;
           session?: string;
@@ -607,10 +669,18 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         const h = body.session ? sessions.get(body.session) : current();
         if (!h) return json(res, 404, { error: "no such session" });
         // 枚举白名单：模式是安全边界，"随便传个字符串"不该被当成合法的权限模式。
-        if (body.mode !== undefined && !PERMISSION_MODES.has(body.mode)) return json(res, 400, { error: "unknown permission mode: " + body.mode });
-        if (body.sandbox !== undefined && !SANDBOX_MODES.has(body.sandbox)) return json(res, 400, { error: "unknown sandbox mode: " + body.sandbox });
-        if (body.mode) h.session.setMode(body.mode as never);
-        if (body.sandbox) h.session.setSandbox(body.sandbox as never);
+        if (body.mode !== undefined && !isPermissionMode(body.mode)) return json(res, 400, { error: "unknown permission mode: " + body.mode });
+        if (body.sandbox !== undefined && !isSandboxMode(body.sandbox)) return json(res, 400, { error: "unknown sandbox mode: " + body.sandbox });
+        if (body.approvalPolicy !== undefined && !isApprovalPolicy(body.approvalPolicy)) return json(res, 400, { error: "invalid approval policy" });
+        if (body.autoApproveEdits !== undefined && typeof body.autoApproveEdits !== "boolean") return json(res, 400, { error: "invalid autoApproveEdits" });
+        const locked = h.session.managedConflict({ permissionMode: body.mode, sandboxMode: body.sandbox,
+          approvalPolicy: body.approvalPolicy, autoApproveEdits: body.autoApproveEdits });
+        if (locked) return json(res, 403, { error: "管理员已固定此设置：" + locked });
+        const previous = h.session.approvals.revision;
+        h.session.applyBehavior({ permissionMode: body.mode, sandboxMode: body.sandbox,
+          approvalPolicy: body.approvalPolicy, autoApproveEdits: body.autoApproveEdits });
+        if (body.revoke === true) h.session.approvals.revoke();
+        if (previous !== h.session.approvals.revision) denyPending(h);
         if (body.agentMode === "default" || body.agentMode === "makePlugin") {
           h.session.setAgentMode(body.agentMode);
         }
@@ -625,15 +695,17 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         const cmd = (body.command ?? "").trim();
         // /compact 可以带关注点：只切第一段当命令，剩下的原样传给摘要器。
         const [name, ...args] = cmd.split(/\s+/);
+        if (isRemoving(h) || deletingSessionId === h.session.sessionId) return json(res, 409, { error: "会话或工作树正在删除" });
+        if (["compact", "clear", "undo"].includes(name) && (h.running || h.compacting)) {
+          return json(res, 409, { error: "会话正在排队、运行或压缩" });
+        }
         if (name === "compact") {
-          if (deletingSessionId === h.session.sessionId || h.compacting) {
-            return json(res, 409, { error: "会话正在删除或压缩" });
-          }
           h.compacting = true;
           const r = await h.session.compactNow(args.join(" ").trim() || undefined).finally(() => {
             h.compacting = false;
           });
-          broadcast({
+          if (r.warning) broadcast({ type: "notice", sessionId: h.session.sessionId, level: "warn", text: r.warning });
+          else broadcast({
             type: "compaction",
             sessionId: h.session.sessionId,
             applied: r.applied,
@@ -680,25 +752,55 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       }
 
       if (route === "/api/config" && req.method === "GET") {
-        return json(res, 200, configPayload(current()));
+        const id = url.searchParams.get("session");
+        const h = id === null ? current() : sessions.get(id);
+        if (!h) return json(res, 404, { error: "会话已关闭，请重新打开设置。" });
+        return json(res, 200, configPayload(h));
+      }
+
+      if (route === "/api/config/models" && req.method === "POST") {
+        const body = (await readJson(req)) as ConfigPatch & { session?: string; refresh?: boolean };
+        const h = body?.session === undefined ? current() : sessions.get(body.session);
+        if (!h) return json(res, 404, { error: "会话已关闭，请重新打开设置。" });
+        if (!body || typeof body !== "object" || (body.baseUrl !== undefined && typeof body.baseUrl !== "string") ||
+          (body.apiKey !== undefined && typeof body.apiKey !== "string")) return json(res, 400, { error: "模型查询参数无效。" });
+        const config = readAppConfig({ workspaceRoot: h.session.workspaceRoot });
+        const provider = body.provider ?? config.model.provider;
+        const base = body.baseUrl ?? (provider === config.model.provider ? config.model.baseUrl : "") ?? "";
+        res.setHeader("cache-control", "no-store");
+        try {
+          const endpoint = modelsEndpoint(provider, base);
+          const key = body.apiKey?.trim() || discoveryKey(provider as ProviderName, base);
+          if (!key) return json(res, 400, { error: "此地址没有可直接使用的密钥。请填写对应的 API Key，再获取模型。" });
+          return json(res, 200, await catalog.list(provider, endpoint, key, body.refresh === true));
+        } catch (err) {
+          return json(res, 400, { error: err instanceof CatalogError ? err.message : "无法获取模型清单。" });
+        }
       }
 
       if (route === "/api/config" && req.method === "POST") {
-        const h0 = current();
-        const body = (await readJson(req)) as ConfigPatch;
+        const body = (await readJson(req)) as ConfigPatch & { session?: string };
+        const h0 = body.session === undefined ? current() : sessions.get(body.session);
+        if (!h0) return json(res, 404, { error: "会话已关闭，请重新打开设置。" });
+        const locked = h0.session.managedConflict(body);
+        if (locked) return json(res, 403, { error: "管理员已固定此设置：" + locked });
         if (body.provider === "compatible" && !body.baseUrl) {
           return json(res, 400, { error: "自定义兼容端点需要填写 Base URL" });
         }
+        const budgetError = validateBudgetSettings(body);
+        if (budgetError) return json(res, 400, { error: budgetError });
         if (body.maxTurns !== undefined && (body.maxTurns < 1 || body.maxTurns > 500)) {
           return json(res, 400, { error: "最大轮次需要在 1 到 500 之间" });
         }
         if (body.temperature !== undefined && (body.temperature < 0 || body.temperature > 2)) {
           return json(res, 400, { error: "temperature 需要在 0 到 2 之间" });
         }
-        if (body.permissionMode !== undefined && !PERMISSION_MODES.has(body.permissionMode)) {
+        if (body.approvalPolicy !== undefined && !isApprovalPolicy(body.approvalPolicy)) return json(res, 400, { error: "invalid approval policy" });
+        if (body.autoApproveEdits !== undefined && typeof body.autoApproveEdits !== "boolean") return json(res, 400, { error: "invalid autoApproveEdits" });
+        if (body.permissionMode !== undefined && !isPermissionMode(body.permissionMode)) {
           return json(res, 400, { error: "unknown permission mode: " + body.permissionMode });
         }
-        if (body.sandboxMode !== undefined && !SANDBOX_MODES.has(body.sandboxMode)) {
+        if (body.sandboxMode !== undefined && !isSandboxMode(body.sandboxMode)) {
           return json(res, 400, { error: "unknown sandbox mode: " + body.sandboxMode });
         }
         // 空串 = "用端点默认"，是合法输入；其余必须是已知档位。
@@ -709,18 +811,33 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         // brick the next start.
         const targetProvider = body.provider ?? h0.session.provider.id;
         if (targetProvider !== "mock") {
+          if (body.baseUrl !== undefined && !body.apiKey?.trim() &&
+              !discoveryKey(targetProvider as ProviderName, body.baseUrl)) {
+            return json(res, 400, { error: "此地址没有匹配的密钥，请填写对应的 API Key。" });
+          }
           const existing = resolveApiKey(targetProvider, body.apiKeyEnv);
           const willHaveKey = Boolean(body.apiKey && body.apiKey.trim()) || Boolean(existing.key);
           if (!willHaveKey) {
             return json(res, 400, { error: "缺少 API Key：请先填写密钥再保存" });
           }
         }
-        const savedConfig = saveAppConfig(h0.session.workspaceRoot, body);
+        const savedConfig = saveAppConfig(h0.session.workspaceRoot, body, {
+          provider: h0.session.provider.id, model: h0.session.model,
+        });
+        const swap = !!(body.provider || body.model || body.baseUrl !== undefined ||
+          body.reasoningEffort !== undefined || body.apiKey !== undefined);
+        let swapError: string | null = null;
+        const configs = new Map([[h0.session.workspaceRoot, savedConfig]]);
         for (const h of sessions.values()) {
-          const sameWorkspace = h.session.workspaceRoot === h0.session.workspaceRoot;
-          if (!sameWorkspace && body.scope !== "user") continue;
-          const behavior = sameWorkspace ? savedConfig.behavior : readAppConfig({ workspaceRoot: h.session.workspaceRoot }).behavior;
+          const root = h.session.workspaceRoot;
+          if (root !== h0.session.workspaceRoot && body.scope !== "user") continue;
+          const config = configs.get(root) ?? readAppConfig({ workspaceRoot: root });
+          configs.set(root, config);
+          const { behavior } = config;
+          const previous = h.session.approvals.revision;
           h.session.applyBehavior({
+            approvalPolicy: body.approvalPolicy === undefined ? undefined : behavior.approvalPolicy,
+            autoApproveEdits: body.autoApproveEdits === undefined ? undefined : behavior.autoApproveEdits,
             permissionMode: body.permissionMode === undefined ? undefined : behavior.permissionMode,
             sandboxMode: body.sandboxMode === undefined ? undefined : behavior.sandboxMode,
             maxTurns: body.maxTurns === undefined ? undefined : behavior.maxTurns,
@@ -728,30 +845,32 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
             temperature: body.temperature === undefined ? undefined : behavior.temperature,
             fallbackModel: body.fallbackModel === undefined ? undefined : behavior.fallbackModel,
           });
-        }
-
-        let swapError: string | null = null;
-        if (opts.buildProvider && (body.provider || body.model || body.baseUrl || body.reasoningEffort !== undefined || body.apiKey !== undefined)) {
-          try {
-            const built = opts.buildProvider({
-              provider: body.provider ?? h0.session.provider.id,
-              model: body.model ?? h0.session.model,
-              baseUrl: body.baseUrl,
-              apiKeyEnv: body.apiKeyEnv,
-              reasoningEffort: body.reasoningEffort ?? readAppConfig({ workspaceRoot: h0.session.workspaceRoot }).behavior.reasoningEffort,
-            });
-            for (const h of sessions.values()) {
-              // 只改同一工作区的会话（user scope 才是全局）：
-              // 以前无条件遍历，在 A 项目保存设置会把 B 会话的 provider/model/baseUrl
-              // 一起换掉 —— B 的转录从此发往 A 的端点。
-              const sameWorkspace = h.session.workspaceRoot === h0.session.workspaceRoot;
-              if (!sameWorkspace && body.scope !== "user") continue;
+          if (previous !== h.session.approvals.revision) denyPending(h);
+          if (opts.buildProvider && swap) {
+            try {
+              const built = opts.buildProvider({
+                provider: body.provider ? config.model.provider : h.session.provider.id,
+                model: body.model !== undefined ? config.model.model : h.session.model,
+                baseUrl: config.model.baseUrl,
+                apiKeyEnv: config.model.apiKeyEnv,
+                reasoningEffort: behavior.reasoningEffort ?? "",
+              });
+              liveModels.set(root, { provider: built.provider, model: built.model });
               h.session.setProvider(built.provider, built.model);
+              if (h === h0) {
+                opts.providerId = built.provider.id;
+                opts.providerNote = built.note;
+              }
+            } catch (err) {
+              swapError = err instanceof Error ? err.message : String(err);
+              continue;
             }
-            opts.providerId = built.provider.id;
-            opts.providerNote = built.note;
-          } catch (err) {
-            swapError = err instanceof Error ? err.message : String(err);
+          }
+          if (swap || body.contextWindow !== undefined) {
+            const limits = swap && opts.buildProvider && body.provider ? config.model : readAppConfig({
+              workspaceRoot: root, overrides: { provider: h.session.provider.id, model: h.session.model },
+            }).model;
+            h.session.setContextWindow(limits.windowOverride);
           }
         }
 
@@ -761,13 +880,6 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
             for (const h of sessions.values()) h.session.setExtensionTools(mcp.tools);
           } catch (err) {
             swapError = swapError ?? (err instanceof Error ? err.message : String(err));
-          }
-        }
-
-        // Window pinning happens last: swapping the provider may re-infer it.
-        if (body.contextWindow !== undefined) {
-          for (const h of sessions.values()) {
-            if (body.contextWindow > 0) h.session.setContextWindow(body.contextWindow);
           }
         }
 
@@ -782,7 +894,13 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       if (route === "/api/config/test" && req.method === "POST") {
         if (!opts.buildProvider) return json(res, 400, { error: "当前进程不支持测试连接" });
         const body = (await readJson(req)) as ConfigPatch;
-        const h = current();
+        const sessionId = (body as { session?: string }).session;
+        const h = sessionId === undefined ? current() : sessions.get(sessionId);
+        if (!h) return json(res, 404, { error: "会话已关闭，请重新打开设置。" });
+        const target = body.provider ?? h.session.provider.id;
+        if (target !== "mock" && body.baseUrl !== undefined && !discoveryKey(target as ProviderName, body.baseUrl)) {
+          return json(res, 400, { error: "请先为此地址配置对应的 API Key。" });
+        }
         let built;
         try {
           built = opts.buildProvider({
@@ -947,14 +1065,17 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       }
 
       if (route === "/api/rules" && req.method === "POST") {
-        const workspace = current().session.workspaceRoot;
-        const body = (await readJson(req)) as Partial<RuleArrays>;
+        const body = (await readJson(req)) as Partial<RuleArrays> & { session?: string };
+        const owner = body.session === undefined ? current() : sessions.get(body.session);
+        if (!owner) return json(res, 404, { error: "会话已关闭，请重新打开规则面板。" });
+        const workspace = owner.session.workspaceRoot;
         const incoming: RuleArrays = {
           allow: body.allow ?? [],
           deny: body.deny ?? [],
           ask: body.ask ?? [],
         };
         for (const [behavior, list] of Object.entries(incoming) as [string, string[]][]) {
+          if (!Array.isArray(list) || list.some(rule => typeof rule !== "string")) return json(res, 400, { error: "规则应为文本列表" });
           for (const rule of list) {
             const problem = isValidRule(rule);
             if (problem) return json(res, 400, { error: behavior + ": " + problem });
@@ -964,6 +1085,8 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         const reloaded = loadSettings(workspace);
         const affected = [...sessions.values()].filter((h) => h.session.workspaceRoot === workspace);
         for (const h of affected) {
+          h.session.approvals.revoke();
+          denyPending(h);
           for (const kind of ["allow", "ask", "deny"] as const) {
             h.session.rules[kind] = [
               ...h.session.rules[kind].filter((r) => r.source !== "project"),
@@ -1002,7 +1125,13 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         const check = validateWorkspace(String(body.path ?? ""));
         if (!check.ok) return json(res, 400, { error: check.error || "无效路径" });
 
-        return json(res, 200, await switchTo(realResolve(check.path)));
+        if (sessionActionPending) return json(res, 409, { error: "另一个会话或工作区操作正在进行" });
+        sessionActionPending = true;
+        try {
+          return json(res, 200, await switchTo(realResolve(check.path)));
+        } finally {
+          sessionActionPending = false;
+        }
       }
 
       if (route === "/api/worktrees" && req.method === "GET") {
@@ -1025,47 +1154,54 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         const body = (await readJson(req)) as {
           action?: string;
           name?: string;
+          requirements?: string[];
           base?: string;
           path?: string;
           force?: boolean;
         };
-        const repo = await mainRepositoryRoot(current().session.workspaceRoot);
-        if (!repo) return json(res, 400, { error: "当前工作区不是 git 仓库" });
-
-        if (body.action === "create") {
-          const created = await createWorktree(repo, String(body.name ?? ""), body.base);
-          if (!created.ok) return json(res, 400, { error: created.error });
-          const state = await switchTo(realResolve(created.path));
-          const fresh = await listWorktrees(repo);
-          return json(res, 200, {
-            ok: true,
-            branch: created.branch,
-            path: created.path,
-            copied: created.copied,
-            state,
-            worktrees: fresh.map((w) => ({
-              ...w,
-              sessions: [...sessions.values()].filter((h) => h.session.workspaceRoot === w.path).length,
-            })),
-          });
-        }
-
-        if (body.action === "remove" && body.path) {
+        if (sessionActionPending) return json(res, 409, { error: "另一个会话或工作区操作正在进行" });
+        sessionActionPending = true;
+        try {
+          const repo = await mainRepositoryRoot(current().session.workspaceRoot);
+          if (!repo) return json(res, 400, { error: "当前工作区不是 git 仓库" });
+          if (body.action === "create") {
+            const created = await createWorktree(repo, String(body.name ?? ""), body.base, body.requirements);
+            if (!created.ok) return json(res, 400, { error: created.error });
+            const state = await switchTo(realResolve(created.path));
+            const fresh = await listWorktrees(repo);
+            return json(res, 200, {
+              ...created,
+              state,
+              worktrees: fresh.map((w) => ({
+                ...w,
+                sessions: [...sessions.values()].filter((h) => h.session.workspaceRoot === w.path).length,
+              })),
+            });
+          }
+          if (body.action !== "remove" || !body.path) return json(res, 400, { error: "unknown action" });
           const target = realResolve(body.path);
+          // 先禁止新回合，再检查已接受的任务。force 只授权丢弃未提交文件。
+          removingWorktree = target;
+          const affected = [...sessions.values()].filter(isRemoving);
+          if (affected.some(h => h.running || h.compacting || h.session.jobs.busy)) {
+            return json(res, 409, { error: "工作树中还有排队、运行或清理中的任务，请先取消或等待完成。" });
+          }
+          await Promise.all(affected.map(h => h.session.flushPersist()));
           const removed = await removeWorktree(repo, target, body.force === true);
           if (!removed.ok) return json(res, 400, { error: removed.error });
-          if (current().session.workspaceRoot === target) await switchTo(repo);
-          for (const [id, h] of [...sessions.entries()]) {
-            if (h.session.workspaceRoot !== target) continue;
-            h.abort?.abort();
-            h.session.jobs.killAll();
-            sessions.delete(id);
+          if (isRemoving(current())) await switchTo(realResolve(repo));
+          for (const h of affected) sessions.delete(h.session.sessionId);
+          for (const root of workspacePlugins.keys()) {
+            if (!isInside(target, root)) continue;
+            shutdownHosts(root);
+            workspacePlugins.delete(root);
           }
           const left = await listWorktrees(repo);
           return json(res, 200, { ok: true, state: await buildState(current()), worktrees: left });
+        } finally {
+          removingWorktree = undefined;
+          sessionActionPending = false;
         }
-
-        return json(res, 400, { error: "unknown action" });
       }
 
       if (route === "/api/browse" && req.method === "GET") {
@@ -1088,11 +1224,11 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       }
 
       if (route === "/api/jobs" && req.method === "POST") {
-        const body = (await readJson(req)) as { action?: string; id?: string };
-        const h = current();
+        const body = (await readJson(req)) as { action?: string; id?: string; session?: string };
+        const h = body.session ? sessions.get(body.session) : current();
+        if (!h) return json(res, 404, { error: "会话不存在" });
         if (body.action === "kill" && body.id) {
-          const ok = h.session.jobs.kill(body.id);
-          broadcast({ type: "jobs", sessionId: h.session.sessionId, jobs: jobsFor(h.session) });
+          const ok = await h.session.jobs.killAndWait(body.id);
           return json(res, 200, { ok });
         }
         return json(res, 400, { error: "unknown action" });
@@ -1136,17 +1272,14 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
     url: "http://" + host + ":" + actualPort + "/",
     port: actualPort,
     close: async () => {
-      for (const h of sessions.values()) {
-        h.abort?.abort();
-        h.session.jobs.killAll();
-        // 未决审批各挂 10 分钟 Timeout，不清掉进程会被句柄钉住。
-        for (const [id, pending] of h.pending) { clearTimeout(pending.timer); pending.resolve("deny"); h.pending.delete(id); }
-      }
+      closing = true;
+      for (const h of sessions.values()) cancelTurn(h);
       // 关窗口/ Ctrl+C 时进程马上要走：先等回合退出再排空落盘队列，
       // 否则最后几条消息还在 append 队列里，进程已经没了（"关掉就少一轮"）。
       await Promise.all([...sessions.values()].map(async (h) => {
+        const cleanup = h.session.jobs.killAll();
         for (const deadline = Date.now() + 3000; h.running && Date.now() < deadline; ) await new Promise((r) => setTimeout(r, 10));
-        await h.session.flushPersist().catch(() => {});
+        await Promise.all([cleanup, h.session.flushPersist().catch(() => {})]);
         h.running = false;
         h.abort = null;
       }));
@@ -1191,6 +1324,8 @@ async function readWorkspaceFile(root: string, rel: string) {
   const base = realResolve(root);
   const target = realResolve(path.join(base, rel));
   if (!isInside(base, target)) throw new Error("path escapes the workspace");
+  const sensitive = protectedRead(path.join(base, rel), target);
+  if (sensitive?.behavior === "deny") throw new HttpError(403, sensitive.message);
   const info = await stat(target);
   if (info.isDirectory()) throw new Error("is a directory");
   if (info.size > 2_000_000) return { path: rel, content: "", truncated: true, size: info.size };
@@ -1198,7 +1333,7 @@ async function readWorkspaceFile(root: string, rel: string) {
   const binary = buf.includes(0);
   return {
     path: rel,
-    content: binary ? "" : buf.toString("utf8"),
+    content: binary ? "" : redactSecrets(buf.toString("utf8")),
     binary,
     size: info.size,
     truncated: false,
