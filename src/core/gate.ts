@@ -84,6 +84,10 @@ export async function gateCall(
   }
 
   const cwd = params.toolContext.cwd;
+  if (request.name === "Bash" && request.input.depends_on === undefined && typeof request.input.command === "string") {
+    const prior = params.operations?.commandDependencies(cwd, request.input.command);
+    if (prior) request.input = { ...request.input, depends_on: prior };
+  }
   const paths = () => {
     const raw = request.name === "Glob" ? request.input.path || cwd
       : request.name === "Grep" ? request.input.path || params.permission.workspaceRoot
@@ -106,17 +110,32 @@ export async function gateCall(
     params.permission,
   );
 
-  const decision = evaluate();
+  const initial = evaluate();
+  const replay = initial.behavior !== "deny" ? await params.operations?.review(call, cwd) : undefined;
+  if (replay?.deny || (replay?.confirm && (params.permission.approvalPolicy === "never" || params.permission.mode === "dontAsk"))) {
+    audit("deny", "replay_blocked");
+    return { type: "tool_result", tool_use_id: request.id, is_error: true,
+      content: replay.deny ?? "上次操作可能已生效，需要单独确认。当前策略不允许审批，已停止重试。" };
+  }
+  const decision: PermissionDecision = replay?.confirm ? {
+    behavior: "ask", reason: "uncertain_retry", canRemember: false,
+    message: "上次相同操作可能已经生效，重试可能重复写入或扣费。请先核实，仅在确认需要重试时允许本次操作。" +
+      (initial.behavior === "ask" ? " " + initial.message : ""),
+  } : initial;
   const key = grantKey(cwd, request.name, request.input, target?.resolved);
   const unchanged = () => params.approvals?.current() !== false &&
     key === grantKey(cwd, request.name, request.input, paths()?.resolved);
   // A decision may wait on a user, another tool in this batch or both.
   call.checkApproval = () => {
-    if (!unchanged()) return false;
-    const now = evaluate();
-    return now.behavior !== "deny" && now.behavior === decision.behavior &&
-      now.reason === decision.reason && now.message === decision.message &&
-      now.memoryRevision === decision.memoryRevision;
+    try {
+      if (!unchanged()) return false;
+      const now = evaluate();
+      return now.behavior !== "deny" && now.behavior === initial.behavior &&
+        now.reason === initial.reason && now.message === initial.message &&
+        now.memoryRevision === initial.memoryRevision;
+    } catch {
+      return false;
+    }
   };
 
   let final = decision;
@@ -148,7 +167,8 @@ export async function gateCall(
         return { type: "tool_result", tool_use_id: request.id, is_error: true,
           content: "<tool_use_error>权限或目标已变化，审批已失效，请重新发起任务。</tool_use_error>" };
       }
-      if (outcome === "allow" || outcome === "task" || outcome === "always") {
+      if (outcome === "allow" || (!replay?.confirm && (outcome === "task" || outcome === "always"))) {
+        if (replay?.confirm) call.confirmedAttempt = replay.confirm;
         const scope = reusable && outcome !== "allow" ? (outcome === "task" ? "task" : "session") : "once";
         if (scope !== "once") params.approvals?.remember(scope, key);
         if (scope === "session") params.onAlwaysAllow?.(request.name, request.input);
@@ -176,6 +196,9 @@ export async function gateCall(
         "] Do not retry the same call; adjust your approach or ask the user.</tool_use_error>",
       is_error: true,
     };
+  }
+  if (request.name === "Bash" && typeof request.input.command === "string" && Array.isArray(request.input.depends_on)) {
+    params.operations?.commandDependencies(cwd, request.input.command, request.input.depends_on);
   }
   return null;
 }

@@ -204,6 +204,10 @@ async function main(): Promise<void> {
   }
 
   const session = runtime.session;
+  if (interactive) session.jobs.onFinish = job => {
+    const code = job.exitCode === undefined ? "" : " exit_code=" + job.exitCode;
+    console.log(paint.dim("\n  [后台任务] " + job.id + " " + job.status + code));
+  };
   const resolved = runtime.resolved;
   if (args.resume) {
     console.log(paint.dim("resumed " + args.resume + " (" + session.messages.length + " messages)"));

@@ -14,6 +14,8 @@ export interface ToolResult {
 export interface ToolContext {
   /** Page text before returning so the loop need not prune a gap in the middle. */
   resultBudget?: number;
+  /** Host-managed output capture and per-query lookup budget. */
+  results?: import("./resultAccess.ts").ResultAccess;
   workspaceRoot: string;
   cwd: string;
   sandbox: SandboxPolicy;
@@ -23,6 +25,10 @@ export interface ToolContext {
   logger: Logger;
   /** Nesting depth for sub-agents; 0 at the top level. */
   depth: number;
+  /** Stable for an explicitly confirmed retry of an unresolved mutation. */
+  operationId?: string;
+  /** Built-in atomic edits report the actual committed version before returning. */
+  onFileCommit?: (path: string, version: string) => void;
   /** Injected by the session so tools never depend on the loop directly. */
   runSubagent?: (
     prompt: string,
@@ -32,8 +38,12 @@ export interface ToolContext {
   agentTypes?: import("../core/agents.ts").AgentType[];
   onProgress?: (chunk: string) => void;
   jobs?: import("../core/jobs.ts").JobManager;
+  /** Only a final, independent foreground command may relinquish the batch barrier. */
+  transferable?: boolean;
   /** A background job may have to wait for capacity after the initial gate. */
   checkApproval?: () => boolean;
+  /** Only supplied for built-in edits in a query. Direct tool users may manage their own snapshots. */
+  checkFileVersion?: (path: string, version: string | null) => string | null;
   approvedMemoryRevision?: string;
   todos?: import("../core/todos.ts").TodoStore;
   skills?: import("../core/skills.ts").SkillMeta[];
@@ -61,7 +71,7 @@ export interface Tool {
    */
   timeoutMs?: number;
   /**
-   * 自动重试次数。**只对只读工具生效**：写操作重试会重复副作用
+   * 自动重试次数，最多 3 次。**只对非破坏性的只读工具生效**：写操作重试会重复副作用
    * （写两次文件、提交两次），那比失败更糟。
    */
   retries?: number;
@@ -98,31 +108,35 @@ export function validateAgainstSchema(
   }
   const props = (schema.properties ?? {}) as Record<string, { type?: string }>;
   for (const key of schema.required ?? []) {
-    if (!(key in input)) return "missing required property: " + key;
+    if (!Object.hasOwn(input, key)) return "missing required property: " + key;
   }
   if (schema.additionalProperties === false) {
     for (const key of Object.keys(input)) {
-      if (!(key in props)) return "unexpected property: " + key;
+      if (!Object.hasOwn(props, key)) return "unexpected property: " + key;
     }
   }
   for (const [key, spec] of Object.entries(props)) {
-    if (!(key in input)) continue;
+    if (!Object.hasOwn(input, key)) continue;
     const constraint = checkConstraint(key, spec as SpecLike, input[key]);
     if (constraint) return constraint;
   }
   return null;
 }
 
-type SpecLike = { type?: string } & Record<string, unknown>;
+type SpecLike = { type?: string | string[] } & Record<string, unknown>;
 
 /**
  * 单字段约束。只做"能给出可行动提示"的那些：
  * enum / pattern / 长度 / 数值范围 / 数组元素类型。
- * 不做 $ref、oneOf、嵌套对象递归 —— 那是给完整校验器的工作，不是这里的职责。
+ * 递归检查嵌套对象和数组，不展开 $ref 或 oneOf。
  */
 function checkConstraint(path: string, spec: SpecLike, v: unknown): string | null {
-  if (v === undefined || v === null) return null;
   const key = path;
+  if (Array.isArray(spec.type)) {
+    if (spec.type.some(type => !checkConstraint(path, { ...spec, type }, v))) return null;
+    return "property " + key + " must match one of: " + spec.type.join(", ");
+  }
+  if (spec.type === "null" && v !== null) return "property " + key + " must be null";
 
   if (spec.type === "string") {
     if (typeof v !== "string") return "property " + key + " must be of type string";
@@ -157,19 +171,19 @@ function checkConstraint(path: string, spec: SpecLike, v: unknown): string | nul
       }
     }
   } else if (spec.type === "object") {
-    if (typeof v !== "object" || Array.isArray(v)) return "property " + key + " must be an object";
+    if (v === null || typeof v !== "object" || Array.isArray(v)) return "property " + key + " must be an object";
     const obj = v as Record<string, unknown>;
     const nestedProps = (spec.properties ?? {}) as Record<string, SpecLike>;
     for (const required of (spec.required as string[] | undefined) ?? []) {
-      if (!(required in obj)) return "property " + key + " is missing required property: " + required;
+      if (!Object.hasOwn(obj, required)) return "property " + key + " is missing required property: " + required;
     }
     if (spec.additionalProperties === false) {
       for (const k of Object.keys(obj)) {
-        if (!(k in nestedProps)) return "property " + key + " has unexpected property: " + k;
+        if (!Object.hasOwn(nestedProps, k)) return "property " + key + " has unexpected property: " + k;
       }
     }
     for (const [k, subSpec] of Object.entries(nestedProps)) {
-      if (!(k in obj)) continue;
+      if (!Object.hasOwn(obj, k)) continue;
       const nested = checkConstraint(key + "." + k, subSpec, obj[k]);
       if (nested) return nested;
     }

@@ -1,3 +1,8 @@
+/** Only a trailing lookup hint belongs to the result being compacted. */
+export function lookupHint(content: string): string {
+  return content.match(/\n\[ReadToolResult result_id=result_[a-f0-9]{32}(?:_partial)? lines=\d+ chars=\d+(?: PARTIAL)?\]$/)?.[0] ?? "";
+}
+
 /** Select evidence before removing the middle of a long, already masked result.
  * Keep matches bounded even when an entire compiler log is one long line. */
 const diagnostic = /\b(?:error|fatal|traceback|exception|assertion(?:error)?|fail(?:ed)?|failure|panic|root[-_ ]cause|exit_code=[1-9]\d*)\b|失败|异常|错误(?!率)|根因|断言/gi;

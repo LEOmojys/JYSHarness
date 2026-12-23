@@ -10,19 +10,15 @@
  *   4. execute tools (parallel read batches, serial write batches)
  *   5. stop hooks, then either continue or terminate
  */
-import {
-  checkObservation, collectWriteGroup, pushMetaNote, PRUNE_BUDGET,
-  pruneResult, recordObservation, timingEvent, toolFeedback,
-} from "./toolSchedule.ts";
-import type { AssistantMessage, Message, ToolResultBlock, ToolUseBlock, Usage } from "./types.ts";
+import { pushMetaNote, timingEvent } from "./toolSchedule.ts";
+import { backgroundUpdates, executeToolBatch, type ToolExecutionState } from "./toolExecution.ts";
+import { ToolOperations } from "./toolOperations.ts";
+import type { AssistantMessage, Message, ToolUseBlock, Usage } from "./types.ts";
 import { toolResultMessage } from "./types.ts";
 import type { TaskApprovals } from "../permissions/approvals.ts";
-import { gateCall, toResultBlock } from "./gate.ts";
-import { mapWithLimit, stableKey } from "../util/async.ts";
 import { estimatorFor, estimateMessagesTokens, estimateToolTokens, extendedBudget, type MeasuredPrefix, type TokenCalibrator } from "../util/tokens.ts";
 import { outputBudget, outputCap, windowFor } from "../context/limits.ts";
 import { projectModelHistory } from "../context/modelHistory.ts";
-import { redactSecrets } from "../util/redact.ts";
 import type { ToolHealth } from "./toolHealth.ts";
 import type { ModelProvider, ProviderError } from "../providers/types.ts";
 import { ProviderError as PE } from "../providers/types.ts";
@@ -37,8 +33,7 @@ import {
   deriveCompaction,
   type CompactionConfig,
 } from "../context/compaction.ts";
-import type { Tool, ToolContext, ToolResult } from "../tools/types.ts";
-import { executeCall, partitionCalls, prepareCall, type PreparedCall } from "../tools/registry.ts";
+import type { Tool, ToolContext } from "../tools/types.ts";
 import type { DecisionContext, PermissionDecision } from "../permissions/engine.ts";
 import { runHooks, type HookDefinition, type HookEvent } from "../hooks/hooks.ts";
 import type { Logger } from "../util/log.ts";
@@ -62,6 +57,9 @@ export interface QueryParams {
   hooks?: Partial<Record<HookEvent, HookDefinition[]>>;
   logger: Logger;
   sessionId: string;
+  /** Child queries share their parent session's turn in the tool queue. */
+  toolOwner?: string;
+  operations?: ToolOperations;
   maxTurns: number;
   maxTokens: number;
   temperature?: number;
@@ -104,7 +102,7 @@ export interface QueryParams {
   onState?: (messages: Message[]) => void;
 }
 
-interface LoopState {
+interface LoopState extends ToolExecutionState {
   messages: Message[];
   turnCount: number;
   maxTokensOverride: number | undefined;
@@ -127,30 +125,21 @@ interface LoopState {
   totalCacheRead: number;
   totalCacheCreation: number;
   modelMs: number;
-  toolMs: number;
   ttftTotal: number;
   ttftCount: number;
   steps: number;
-  /** 同一工具调用的连续相同结果，用于提示模型停止无效循环。 */
-  recentCallResults: Map<string, { fingerprint: string; count: number }>;
-  /** 验证命令族计数（git status/pytest 等），用于族级重复提示。 */
-  commandFamilies: Map<string, number>;
   /** 连续多少个只读步骤没有产生任何写入。 */
   readOnlyStreak: number;
-  readFiles: Map<string, { mtimeMs: number; size: number }>; // 已观察文件（先读后写）
   budgetNudgeSent: boolean;
 }
 
 const MAX_OUTPUT_RECOVERY = 3;
 const MAX_STOP_HOOK_DENIALS = 3;
-/** 单批只读工具的最大并行度。 */
-const MAX_PARALLEL_TOOLS = 8;
-/** 不同文件的写操作可并行的上限（同文件永远串行）。 */
-const MAX_PARALLEL_WRITES = 4;
 const ESCALATED_MAX_TOKENS = 32_000;
 const MAX_TRANSIENT_RETRIES = 3;
 
 export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEvent, TerminalReason> {
+  if (!params.operations) params = { ...params, operations: new ToolOperations() };
   let activeWindow = windowFor(params.provider, params.model, params.contextWindow);
   let compactionCfg = params.compaction ?? deriveCompaction(activeWindow);
   let calibrator = params.calibrator;
@@ -297,6 +286,9 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
       }
       state.turnCount++;
       yield { type: "turn_start", turn: state.turnCount };
+
+      const update = backgroundUpdates(params);
+      if (update) pushMetaNote(state, params.onState, update);
 
       if (state.readOnlyStreak === 3) {
         pushMetaNote(
@@ -445,7 +437,12 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
         return "model_error";
       } else if (source.length && !summary) {
         // 摘要不可用（没有 provider / 请求失败）时才退回 snip，并且明确告诉用户。
-        const fallback = snip(state.messages, compactionCfg.keepRecentMessages);
+        let fallback = snip(state.messages, compactionCfg.keepRecentMessages);
+        // A fixed number of tool pairs can exceed a small window once tool
+        // schemas are counted. Only shorten the tail if the request cannot fit.
+        if (!outputFor(budget(prepareMessages(fallback.messages)) * Math.max(1, factor))) {
+          fallback = snip(state.messages, compactionCfg.keepRecentMessages, tailBudget);
+        }
         if (fallback.dropped > 0) {
           state.messages = fallback.messages;
           try {
@@ -666,6 +663,13 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
       }
     }
 
+    const toolUses = assistant.content.filter((b): b is ToolUseBlock => b.type === "tool_use");
+    if (toolUses.some(call => typeof call.id !== "string" || !call.id.trim()) ||
+        new Set(toolUses.map(call => call.id)).size !== toolUses.length) {
+      yield { type: "done", reason: "model_error", turns: state.turnCount,
+        error: "Invalid or duplicate tool call IDs in one response. No tools were executed for this response." };
+      return "model_error";
+    }
     state.messages = [...state.messages, assistant];
     try {
       params.onState?.(state.messages);
@@ -747,7 +751,6 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
     }
 
     // ---------- 4. tool execution ----------
-    const toolUses = assistant.content.filter((b): b is ToolUseBlock => b.type === "tool_use");
     if (toolUses.length === 0) {
       // ---------- 5. stop hooks ----------
       const stopHook = await runHooks(
@@ -790,137 +793,7 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
       return "completed";
     }
 
-    const results: ToolResultBlock[] = [];
-    const lookup = {
-      get: (n: string) => params.preloadedToolMap.get(n),
-      names: () => params.tools.map((t) => t.name),
-    };
-    const prepared = toolUses.map((tu) =>
-      prepareCall(lookup, { id: tu.id, name: tu.name, input: tu.input }),
-    );
-
-    // Permissions/hooks run serially (they may prompt the user); execution
-    // then partitions into parallel-read and serial-write batches.
-    const approved: PreparedCall[] = [];
-    for (const call of prepared) {
-      const block = await gateCall(call, params);
-      if (block) {
-        block.content = redactSecrets(block.content);
-        results.push(block);
-        // Blocked calls still surface in the UI: silence would look like a hang.
-        yield {
-          type: "tool_end",
-          id: call.request.id,
-          name: call.request.name,
-          result: { content: block.content, isError: true },
-          durationMs: 0,
-        };
-      } else {
-        approved.push(call);
-      }
-    }
-
-    const batches = partitionCalls(approved);
-    for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
-      const batch = batches[batchIndex]!;
-      if (batch.concurrencySafe) {
-        // 同一批里完全相同的只读调用只执行一次：模型经常一口气读同一份文件两遍，
-        // 那是纯重复的 token 和 IO。判重键 = 工具名 + 稳定序列化的入参。
-        const keyOf = (c: PreparedCall) => c.request.name + ":" + stableKey(c.request.input);
-        const unique: PreparedCall[] = [];
-        const seen = new Map<string, PreparedCall>();
-        for (const c of batch.calls) {
-          const dedupable = c.tool?.isReadOnly === true;
-          const key = keyOf(c);
-          if (dedupable && seen.has(key)) continue;
-          if (dedupable) seen.set(key, c);
-          unique.push(c);
-        }
-
-        // 并发有上限：只读批量并行是为了延迟，不是为了把句柄打爆。
-        const outcomes = await mapWithLimit(
-          unique,
-          MAX_PARALLEL_TOOLS,
-          async (call) => ({ call, outcome: await timedExecute(call, params, state) }),
-        );
-        const byCall = new Map(outcomes.map((o) => [o.call, o]));
-
-        for (const call of batch.calls) {
-          const original = call.tool?.isReadOnly === true ? seen.get(keyOf(call)) ?? call : call;
-          const hit = byCall.get(original);
-          const outcome = hit?.outcome ?? { result: { content: "internal: missing outcome", isError: true }, durationMs: 0 };
-          const isDup = Boolean(hit && hit.call !== call);
-          const result = isDup
-            ? {
-                ...outcome.result,
-                metadata: { ...(outcome.result.metadata ?? {}), dedupedFrom: hit!.call.request.id },
-              }
-            : outcome.result;
-          results.push(toResultBlock(call.request.id, call.request.name, result));
-          yield {
-            type: "tool_end",
-            id: call.request.id,
-            name: call.request.name,
-            result,
-            durationMs: isDup ? 0 : outcome.durationMs,
-          };
-        }
-      } else {
-        // 不同文件的写操作彼此独立：按目标路径分组并行，同文件仍保序。
-        const { calls: group, endIndex } = collectWriteGroup(
-          batches,
-          batchIndex,
-          params.toolContext.cwd,
-          MAX_PARALLEL_WRITES,
-        );
-        batchIndex = endIndex;
-        if (group.length === 1) {
-          const call = group[0]!;
-          yield {
-            type: "tool_start",
-            id: call.request.id,
-            name: call.request.name,
-            input: call.request.input,
-          };
-          const outcome = await timedExecute(call, params, state);
-          results.push(toResultBlock(call.request.id, call.request.name, outcome.result));
-          yield {
-            type: "tool_end",
-            id: call.request.id,
-            name: call.request.name,
-            result: outcome.result,
-            durationMs: outcome.durationMs,
-          };
-        } else {
-          for (const call of group) {
-            yield {
-              type: "tool_start",
-              id: call.request.id,
-              name: call.request.name,
-              input: call.request.input,
-            };
-          }
-          const outcomes = await mapWithLimit(
-            group,
-            MAX_PARALLEL_WRITES,
-            async (call) => ({ call, outcome: await timedExecute(call, params, state) }),
-          );
-          for (const { call, outcome } of outcomes) {
-            results.push(toResultBlock(call.request.id, call.request.name, outcome.result));
-            yield {
-              type: "tool_end",
-              id: call.request.id,
-              name: call.request.name,
-              result: outcome.result,
-              durationMs: outcome.durationMs,
-            };
-          }
-        }
-      }
-    }
-
-    // 多轮"只看不改"是长任务里最典型的空转。
-    const wroteSomething = approved.some((call) => call.tool?.isReadOnly !== true);
+    const { results, wroteSomething } = yield* executeToolBatch(toolUses, params, state);
     state.readOnlyStreak = wroteSomething ? 0 : state.readOnlyStreak + 1;
     state.steps += results.length;
     state.messages = [...state.messages, toolResultMessage(results)];
@@ -950,83 +823,6 @@ function recordUsage(state: LoopState, usage: Usage): HarnessEvent {
     type: "usage", usage, totalInput: state.totalInput, totalOutput: state.totalOutput,
     cacheRead: state.totalCacheRead, cacheCreation: state.totalCacheCreation,
   };
-}
-
-async function timedExecute(
-  call: PreparedCall,
-  params: QueryParams,
-  state: LoopState,
-): Promise<{ result: ToolResult; durationMs: number }> {
-  const started = Date.now();
-  // 编辑现有文件前，先确认模型已经读取当前版本。
-  const blocked = await checkObservation(state, call, params.toolContext.cwd);
-  if (blocked) return { result: { content: blocked, isError: true }, durationMs: 0 };
-  // 熔断：同一个工具连续失败多次后先歇一会。
-  const shorted = params.toolHealth?.check(call.request.name);
-  if (shorted) {
-    return {
-      result: { content: "<tool_use_error>" + shorted + "</tool_use_error>", isError: true },
-      durationMs: 0,
-    };
-  }
-
-  if (params.signal.aborted || params.approvals?.current() === false || (call.checkApproval && !call.checkApproval())) {
-    const reason = "permission_changed";
-    params.approvals?.record({ tool: call.request.name, origin: params.toolContext.depth ? "subagent" : "main", behavior: "deny", reason });
-    return { result: { content: "操作已取消或权限、目标发生变化，请重新发起请求。", isError: true }, durationMs: 0 };
-  }
-  const result = await executeCall(call, {
-    resultBudget: PRUNE_BUDGET,
-    ...params.toolContext, signal: params.signal, readRules: params.permission.rules, checkApproval: call.checkApproval,
-  });
-  // A capacity refusal did not execute the tool. Don't trip its circuit breaker.
-  if (!result.metadata?.resourceBlocked) params.toolHealth?.record(call.request.name, Boolean(result.isError));
-
-  const post = await runHooks(
-    params.hooks?.PostToolUse,
-    {
-      event: "PostToolUse",
-      sessionId: params.sessionId,
-      cwd: params.toolContext.cwd,
-      toolName: call.request.name,
-      toolInput: call.request.input,
-      toolResult: result.content,
-    },
-    { cwd: params.toolContext.cwd, logger: params.logger, signal: params.signal },
-  );
-  let content = result.content;
-  if (post.additionalContext) content += "\n\n[hook context] " + post.additionalContext;
-  if (post.decision === "deny") content += "\n\n[hook feedback] " + (post.reason ?? "review this result");
-
-  // 失败是单独的语义：很多钩子只关心"这条命令炸了"，不想在上百次成功里过滤。
-  if (result.isError) {
-    const failed = await runHooks(
-      params.hooks?.PostToolUseFailure,
-      {
-        event: "PostToolUseFailure",
-        sessionId: params.sessionId,
-        cwd: params.toolContext.cwd,
-        toolName: call.request.name,
-        toolInput: call.request.input,
-        toolResult: result.content,
-      },
-      { cwd: params.toolContext.cwd, logger: params.logger, signal: params.signal },
-    );
-    if (failed.additionalContext) content += "\n\n[failure hook] " + failed.additionalContext;
-  }
-
-  const feedback = toolFeedback(state, call, content, Boolean(result.isError));
-  if (feedback) content += feedback;
-  if (!result.isError) {
-    await recordObservation(state, call, params.toolContext.cwd);
-    if (call.request.name === "Grep" && params.preloadedToolMap.get("Grep") === call.tool) {
-      const observations = result.metadata?.observations as { path: string; mtimeMs: number; size: number }[] | undefined;
-      for (const observation of observations ?? []) state.readFiles.set(observation.path, observation);
-    }
-  }
-  const durationMs = Date.now() - started; state.toolMs += durationMs; // 统一出口累加工具用时
-  // Hooks can add diagnostics after the registry has sanitised the tool body.
-  return { result: { ...result, content: pruneResult(redactSecrets(content)) }, durationMs };
 }
 
 /** Attach runtime data once to the initiating request, keeping the prefix stable within a turn. */

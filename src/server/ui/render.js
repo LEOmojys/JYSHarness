@@ -15,6 +15,48 @@ const TURN_PAGE = 40;
 
 const JOB_STATUS_LABEL = { queued: "排队中", running: "运行中", done: "已完成", failed: "失败", killed: "已终止" };
 
+function showJobNotice(text) {
+  const bar = $("jobNotice");
+  bar.replaceChildren();
+  bar.classList.toggle("hidden", !text);
+  if (!text) return;
+  bar.appendChild(el("span", "", text));
+  bar.appendChild(button("ghost", "查看任务", () => { activePanel = "jobs"; renderPanel(); }));
+  bar.appendChild(button("ghost", "关闭", () => showJobNotice("")));
+}
+
+function renderForegroundActions(session, foreground = []) {
+  const box = $("foregroundActions");
+  box.replaceChildren();
+  box.classList.toggle("hidden", !foreground.length);
+  for (const entry of foreground) {
+    const submit = async () => {
+      if (move.disabled || state?.sessionId !== session) return;
+      move.disabled = true;
+      try {
+        const res = await fetch("/api/jobs", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ action: "background", session, id: entry.id }),
+        });
+        const data = await res.json();
+        if (state?.sessionId !== session) return;
+        if (!res.ok || !data.ok) return showJobNotice(data.error || "无法转到后台，请检查任务状态。");
+        const current = state.jobs?.find(j => j.id === data.jobId);
+        if (!current || current.status === "running") showJobNotice(data.jobId + " 已转到后台");
+        move.remove();
+      } catch {
+        if (state?.sessionId === session) showJobNotice("未能确认命令状态，请检查后台任务。");
+      } finally { move.disabled = false; }
+    };
+    const move = button("ghost", "转到后台", () => confirmDialog({
+      title: "将正在运行的命令转到后台？", okLabel: "转到后台", onOk: submit,
+      text: "原超时仍然生效。停止本轮不会终止它，可在后台任务面板单独终止。\n\n" + entry.command,
+    }));
+    move.title = entry.command;
+    box.appendChild(move);
+  }
+}
+
 // Job IDs are local to a session. Keep the displayed session even if the user switches tabs.
 function renderJobsPanel(body, session, jobs) {
   if (!jobs.length) body.appendChild(el("div", "panel-empty", "暂无后台任务。Bash 带 run_in_background 参数即可启动。"));
@@ -22,7 +64,7 @@ function renderJobsPanel(body, session, jobs) {
     const card = el("div", "job-card");
     const top = el("div", "job-top");
     top.appendChild(el("span", "pill " + j.status, JOB_STATUS_LABEL[j.status] || j.status));
-    top.appendChild(el("span", "job-cmd", j.command));
+    top.appendChild(el("span", "job-cmd", j.id + " · " + j.command));
     if (j.status === "running" || j.status === "queued") {
       top.appendChild(button("ghost", j.status === "queued" ? "取消排队" : "终止", async () => {
         try {

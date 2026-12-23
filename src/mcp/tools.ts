@@ -8,23 +8,17 @@ export function toolNameFor(server: string, tool: string): string {
 }
 
 /**
- * 重连包装：调用失败时，如果进程已死就重启一次再试。
- *
- * 为什么不无条件重试：MCP server 正常返回的错误（工具自己的业务失败）重试
- * 只会得到同样的错误；只有"进程没了"才值得重启。判断依据是 alive()，
- * 不是错误信息里的关键字。
+ * 只在发送前重连。断线时无法确定服务端是否已完成写入，禁止重放在途请求。
+ * 只读工具的重试次数和权限复核统一由 registry 管理。
  */
 export async function callWithReconnect<T>(
   opts: { call: () => Promise<T>; alive: () => boolean; restart: () => Promise<void>; onRestart?: () => void },
 ): Promise<T> {
-  try {
-    return await opts.call();
-  } catch (err) {
-    if (opts.alive()) throw err;
+  if (!opts.alive()) {
     await opts.restart();
     opts.onRestart?.();
-    return await opts.call();
   }
+  return opts.call();
 }
 
 /**
@@ -36,6 +30,8 @@ export class McpHost {
   private client: McpClient;
   private reconnect: () => Promise<McpClient>;
   private logger: Logger;
+  private restarting?: Promise<void>;
+  private closed = false;
   restarts = 0;
 
   // 注意：Node 的类型剥离不支持参数属性（constructor(readonly x)），
@@ -65,11 +61,22 @@ export class McpHost {
   }
 
   async restart(): Promise<void> {
+    if (this.closed) throw new Error("MCP host is closed");
+    if (!this.restarting) this.restarting = this.replaceClient().finally(() => { this.restarting = undefined; });
+    return this.restarting;
+  }
+
+  private async replaceClient(): Promise<void> {
     this.restarts++;
     this.logger.warn("mcp " + this.name + ": restarting after crash (attempt " + this.restarts + ")");
     try {
       const previous = this.client;
-      this.client = await this.reconnect();
+      const replacement = await this.reconnect();
+      if (this.closed) {
+        replacement.close();
+        throw new Error("MCP host is closed");
+      }
+      this.client = replacement;
       previous.close();
     } catch (err) {
       this.logger.warn("mcp " + this.name + ": restart failed: " + (err instanceof Error ? err.message : String(err)));
@@ -81,23 +88,32 @@ export class McpHost {
     toolName: string,
     args: Record<string, unknown>,
     timeoutMs?: number,
+    signal?: AbortSignal,
+    checkApproval?: () => boolean,
+    operationId?: string,
   ): Promise<{ content: string; isError?: boolean }> {
+    signal?.throwIfAborted();
     return callWithReconnect({
       // 超时必须传下去：client 默认 20s 会把工具层声明的 120s 架空
-      call: () => this.client.callTool(toolName, args, timeoutMs),
+      call: () => {
+        signal?.throwIfAborted();
+        if (checkApproval?.() === false) throw new Error("MCP approval expired");
+        return this.client.callTool(toolName, args, timeoutMs, signal, operationId);
+      },
       alive: () => this.client.alive,
       restart: () => this.restart(),
     });
   }
 
   close(): void {
+    this.closed = true;
     this.client.close();
   }
 }
 
 export function mcpToolsFor(host: McpHost, defs?: McpToolDefinition[]): Tool[] {
   return (defs ?? host.tools).map((def) => {
-    const readOnly = def.annotations?.readOnlyHint === true;
+    const readOnly = def.annotations?.readOnlyHint === true && def.annotations.destructiveHint !== true;
     const tool: Tool = {
       name: toolNameFor(host.name, def.name),
       description:
@@ -116,14 +132,15 @@ export function mcpToolsFor(host: McpHost, defs?: McpToolDefinition[]): Tool[] {
       maxOutputChars: 50_000,
       // 只读工具允许一次自动重试（重试写操作会重复副作用）
       retries: readOnly ? 1 : 0,
-      async call(input): Promise<ToolResult> {
+      async call(input, ctx): Promise<ToolResult> {
         try {
-          const result = await host.callTool(def.name, input, tool.timeoutMs);
+          const result = await host.callTool(def.name, input, tool.timeoutMs, ctx.signal, ctx.checkApproval, ctx.operationId);
           return { content: result.content, isError: result.isError };
         } catch (err) {
           return {
             content: "MCP call failed: " + (err instanceof Error ? err.message : String(err)),
             isError: true,
+            metadata: { outcomeUnknown: true },
           };
         }
       },

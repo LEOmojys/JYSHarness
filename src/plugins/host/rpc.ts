@@ -47,7 +47,7 @@ export interface HostRequest {
   /** tool.call */
   toolName?: string;
   input?: Record<string, unknown>;
-  context?: Pick<ToolContext, "workspaceRoot" | "cwd" | "sandbox" | "depth">;
+  context?: Pick<ToolContext, "workspaceRoot" | "cwd" | "sandbox" | "depth" | "operationId">;
   /** route */
   httpMethod?: string;
   path?: string;

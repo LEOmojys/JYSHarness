@@ -201,6 +201,25 @@ function runShell(
   });
 }
 
+/** A handler may rewrite input only via its returned updatedInput, never by reference. */
+async function runHandler(def: HookDefinition, payload: HookPayload, signal?: AbortSignal) {
+  const timeout = clampHookTimeout(def.timeoutMs);
+  let timer: ReturnType<typeof setTimeout>;
+  let onAbort: () => void;
+  const stop = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("hook timed out after " + timeout + "ms")), timeout);
+    onAbort = () => reject(new Error("hook cancelled"));
+    signal?.addEventListener("abort", onAbort, {once:true});
+  });
+  try {
+    const result = await Promise.race([stop, def.handler!(structuredClone(payload))]);
+    return result && structuredClone(result);
+  } finally {
+    clearTimeout(timer!);
+    signal?.removeEventListener("abort", onAbort!);
+  }
+}
+
 export async function runHooks(
   defs: HookDefinition[] | undefined,
   payload: HookPayload,
@@ -232,13 +251,18 @@ export async function runHooks(
   };
 
   for (const def of defs) {
+    if (opts.signal?.aborted) {
+      if (decisionEvent) merge({decision:"deny",reason:"hook cancelled"});
+      break;
+    }
     if (!matchesTool(def, payload.toolName)) continue;
 
     // async 钩子只用来做日志/通知：不等结果，也不允许影响主流程。
     if (def.async) {
       if (def.handler) {
+        const snapshot = structuredClone(payload);
         void Promise.resolve()
-          .then(() => def.handler!(payload))
+          .then(() => def.handler!(snapshot))
           .catch((err) => opts.logger.warn("async hook failed: " + (err instanceof Error ? err.message : String(err))));
       } else if (def.command) {
         void runShell(def.command, JSON.stringify(payload), {
@@ -253,7 +277,7 @@ export async function runHooks(
     // spawning a shell for every tool call.
     if (def.handler) {
       try {
-        const out = await def.handler(payload);
+        const out = await runHandler(def, payload, opts.signal);
         if (out) merge(out);
       } catch (err) {
         combined.error = err instanceof Error ? err.message : String(err);
@@ -284,6 +308,10 @@ export async function runHooks(
       }
       if (code === 2) {
         merge({ decision: "deny", reason: stderr.trim() || "blocked by hook" });
+        continue;
+      }
+      if (truncated && decisionEvent) {
+        merge({ decision: "deny", reason: "hook output truncated before a reliable decision could be read" });
         continue;
       }
       if (code !== 0) {

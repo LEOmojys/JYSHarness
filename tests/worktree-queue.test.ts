@@ -37,7 +37,15 @@ function fixture(t: TestContext) {
       "const fs = require('node:fs'), path = require('node:path'), cp = require('node:child_process')",
       "const root = path.dirname(__dirname), has = fs.existsSync",
       "const git = (...args) => cp.execFileSync('git', args, { cwd:root, encoding:'utf8' }).trim()",
-      "if (has(path.join(root,'.harness','repo.lock')) || !has(path.join(root,'.harness','merge-queue.lock'))) throw Error('lock')",
+      // Another candidate can hold repo.lock briefly while adding its worktree.
+      // The queue lock must stay held, but repo.lock must be released while we run.
+      "const repoLock=path.join(root,'.harness','repo.lock'), queueLock=path.join(root,'.harness','merge-queue.lock')",
+      "const lockDeadline=Date.now()+3000",
+      "while (has(repoLock)) {",
+      " if (!has(queueLock) || Date.now()>=lockDeadline) throw Error('queue lock lost or repo lock held during verification')",
+      " Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20)",
+      "}",
+      "if (!has(queueLock)) throw Error('queue lock missing')",
       "if (!process.env.JYS_TASK_ID || process.env.JYS_TASK_ID !== path.basename(process.cwd())) throw Error('identity')",
       "const state = ['a','b'].filter(x => has(x)).join('')",
       "fs.appendFileSync(path.join(__dirname, 'runs'), state+' '+process.env.JYS_TASK_ID+'\\n')",

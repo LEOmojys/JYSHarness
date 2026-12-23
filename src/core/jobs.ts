@@ -3,12 +3,17 @@
  * agent loop, but its output still has to reach the model on demand.
  */
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { backgroundPool, type BackgroundPool } from "./backgroundPool.ts";
-import { shellForPlatform } from "../sandbox/commands.ts";
+import { BuildHistory } from "./jobDependencies.ts";
+import { runCommand, shellForPlatform, type CommandResult } from "../sandbox/commands.ts";
 import { watchSandboxExit } from "../sandbox/win.ts";
 import { buildSpawnPlan } from "../sandbox/policy.ts";
 import { redactSecrets } from "../util/redact.ts";
+import { boundPipeDrain, capturePipe } from "../util/capturePipe.ts";
+import { resultHint, type ResultAccess } from "../tools/resultAccess.ts";
+import type { ResultRef } from "../session/toolResults.ts";
 import type { SandboxPolicy } from "../sandbox/paths.ts";
 
 export type JobStatus = "queued" | "running" | "done" | "failed" | "killed";
@@ -19,6 +24,7 @@ interface JobOptions {
   env?: Record<string, string>;
   signal?: AbortSignal;
   checkApproval?: () => boolean;
+  output?: ReturnType<ResultAccess["capture"]>;
 }
 
 function directoryIdentity(dir: string): string {
@@ -30,12 +36,15 @@ function directoryIdentity(dir: string): string {
 export interface Job {
   id: string;
   command: string;
+  cwd?: string;
   startedAt: number;
   finishedAt?: number;
   status: JobStatus;
   exitCode?: number;
   output: string;
   truncated: boolean;
+  resultRef?: ResultRef;
+  lookupFailed?: boolean;
   child?: ChildProcess;
   waitReason?: string;
   resourceBlocked?: boolean;
@@ -49,15 +58,166 @@ const MAX_OUTPUT = 200_000;
 const MAX_JOBS = 32;
 
 export class JobManager {
+  readonly builds = new BuildHistory();
   private jobs = new Map<string, Job>();
   // A cancelled job can leave the bounded history before its ACL sweep finishes.
   private pending = new Set<Promise<void>>();
   private seq = 0;
   private pool: BackgroundPool;
   onChange?: () => void;
+  onForegroundChange?: () => void;
+  onFinish?: (job: Job) => void;
+  private readonly waiters = new Map<Job, Set<() => void>>();
+  private readonly updates = new Map<string, string>();
+  private ignoreThrough = 0;
+  private readonly foregroundCancels = new Set<() => void>();
+  private readonly foreground = new Map<string, {
+    command: string; startedAt: number; transfer(): { jobId?: string; error?: string };
+  }>();
 
   constructor(pool = backgroundPool) {
     this.pool = pool;
+  }
+
+  private notify(listener?: () => void) {
+    try { listener?.(); } catch { /* Observers do not own the process. */ }
+  }
+
+  private settle(job: Job, status: "done" | "failed" | "killed", code?: number) {
+    if (job.finishedAt !== undefined) return;
+    job.status = status;
+    job.exitCode = code;
+    job.finishedAt = Date.now();
+    if (status === "done" && code === 0 && job.cwd) this.builds.succeeded(job.cwd, job.id);
+    for (const wake of this.waiters.get(job) ?? []) wake();
+    this.evictFinished();
+    if (Number(job.id.slice(4)) > this.ignoreThrough) {
+      this.updates.set(job.id, job.id + " " + status + (code !== undefined ? " exit_code=" + code : ""));
+      if (this.updates.size > MAX_JOBS) this.updates.delete(this.updates.keys().next().value!);
+      try { this.onFinish?.(job); } catch { /* A disconnected observer cannot change the outcome. */ }
+    }
+    this.notify(this.onChange);
+  }
+
+  acknowledge(id: string) { this.updates.delete(id); }
+
+  resetUpdates() {
+    this.builds.clear();
+    this.ignoreThrough = this.seq;
+    this.updates.clear();
+  }
+
+  /** Only host-generated status, never the command or output. No extra model turn. */
+  takeUpdates(allowed: (id: string) => boolean = () => true): string {
+    const rows: string[] = [];
+    for (const [id, row] of this.updates) {
+      if (!allowed(id)) continue;
+      rows.push(row);
+      this.updates.delete(id);
+    }
+    if (!rows.length) return "";
+    return "Background jobs finished: " + rows.slice(-8).join(", ") +
+      (rows.length > 8 ? " (older updates omitted; see JobList)." : ".") +
+      " Use JobOutput if you need the details. Do not resubmit finished jobs.";
+  }
+
+  foregroundList() {
+    return [...this.foreground].map(([id, entry]) => ({
+      id, command: redactSecrets(entry.command), startedAt: entry.startedAt,
+    }));
+  }
+
+  transfer(id: string) {
+    return this.foreground.get(id)?.transfer() ?? { error: "命令已结束或已转入后台。" };
+  }
+
+  runningCommand(command: string, cwd: string) {
+    return this.list().find(j => j.command === command && j.cwd === cwd &&
+      (j.status === "running" || j.status === "queued"));
+  }
+
+  /** Keep the original child, timeout, output sink and sandbox cleanup. Only
+   * the owner of cancellation and the promise awaited by Bash change. */
+  runForeground(command: string, options: JobOptions & { timeoutMs: number }): Promise<
+    { result: CommandResult; ref?: ResultRef } | { jobId: string }
+  > {
+    const opts = { ...options };
+    opts.signal?.throwIfAborted();
+    const id = randomUUID();
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    this.foregroundCancels.add(cancel);
+    opts.signal?.addEventListener("abort", cancel, { once: true });
+    let job: Job | undefined;
+    let tail = "";
+    let seen = 0;
+    let transferred!: (value: { jobId: string }) => void;
+    const handoff = new Promise<{ jobId: string }>(resolve => { transferred = resolve; });
+    const detach = () => {
+      opts.signal?.removeEventListener("abort", cancel);
+      delete opts.signal;
+      delete opts.checkApproval;
+      this.foregroundCancels.delete(cancel);
+      if (this.foreground.delete(id)) this.notify(this.onForegroundChange);
+    };
+    const processResult = runCommand(command, {
+      cwd: opts.cwd, policy: opts.policy, env: opts.env, signal: controller.signal,
+      timeoutMs: opts.timeoutMs, output: opts.output,
+      onOutput: chunk => {
+        const text = chunk.toString("utf8");
+        seen += text.length;
+        tail = (tail + text).slice(-8_000);
+        if (/^[\uDC00-\uDFFF]/.test(tail)) tail = tail.slice(1);
+        if (job) {
+          job.output = tail;
+          job.truncated = seen > tail.length;
+        }
+      },
+      onSpawn: child => {
+        if (controller.signal.aborted) return;
+        this.foreground.set(id, { command, startedAt, transfer: () => {
+          if (child.killed || child.exitCode !== null || child.signalCode !== null || controller.signal.aborted ||
+              opts.checkApproval?.() === false) return { error: "命令已结束、已取消或权限已变更。" };
+          const reason = this.pool.adopt(this, cleanup);
+          if (reason) return { error: reason + "，命令继续在前台运行。" };
+          job = { id: "job_" + ++this.seq, command, cwd: opts.cwd, startedAt, child, cleanup,
+            status: "running", output: tail, truncated: seen > tail.length };
+          this.jobs.set(job.id, job);
+          this.builds.background(opts.cwd, command, job.id);
+          this.evictFinished();
+          detach();
+          this.notify(this.onChange);
+          transferred({ jobId: job.id });
+          return { jobId: job.id };
+        } });
+        this.notify(this.onForegroundChange);
+      },
+    });
+    const completed = processResult.then(async result => {
+      detach();
+      const ref = await opts.output?.finish(job ? 8_000 : undefined).catch(() => undefined);
+      if (job) {
+        job.truncated = seen > tail.length;
+        job.resultRef = ref;
+        job.lookupFailed = !ref && job.truncated;
+        if (result.timedOut) job.output += "\n[command timed out]";
+        this.settle(job, result.exitCode === 0 && !result.timedOut ? "done" : "failed", result.exitCode);
+      }
+      return { result, ref };
+    }, async err => {
+      detach();
+      await opts.output?.finish().catch(() => undefined);
+      if (job) {
+        job.output += "\n" + redactSecrets(String(err));
+        this.settle(job, "failed");
+      }
+      throw err;
+    });
+    const cleanup = completed.then(() => {}, () => {});
+    this.pending.add(cleanup);
+    void cleanup.then(() => this.pending.delete(cleanup));
+    return Promise.race([completed, handoff]);
   }
 
   start(command: string, opts: JobOptions): Job {
@@ -70,9 +230,10 @@ export class JobManager {
     let finish!: () => void;
     const cleanup = new Promise<void>(resolve => { finish = resolve; });
     const job: Job = {
-      id, command, startedAt: Date.now(), status: "queued", output: "", truncated: false, cleanup,
+      id, command, cwd: opts.cwd, startedAt: Date.now(), status: "queued", output: "", truncated: false, cleanup,
     };
     this.jobs.set(id, job);
+    this.builds.background(opts.cwd, command, id);
     const abort = () => { if (job.status === "queued") this.kill(id); };
     const detach = () => {
       snapshot.signal?.removeEventListener("abort", abort);
@@ -83,18 +244,15 @@ export class JobManager {
       waiting: reason => {
         if (job.waitReason === reason) return;
         job.waitReason = reason;
-        this.onChange?.();
+        this.notify(this.onChange);
       },
       fail: (message, resourceBlocked) => {
         detach();
         finish();
         job.resourceBlocked = resourceBlocked;
-        job.status = "failed";
-        job.finishedAt = Date.now();
         job.output = [job.waitReason, redactSecrets(message)].filter(Boolean).join("。");
         delete job.waitReason;
-        this.evictFinished();
-        this.onChange?.();
+        this.settle(job, "failed");
       },
       launch: () => {
         detach();
@@ -164,25 +322,27 @@ export class JobManager {
       const tail = (oldTail + chunk.toString("utf8")).slice(-tailLimit);
       job.output = head + omission + tail;
     };
-    child.stdout?.on("data", append);
-    child.stderr?.on("data", append);
+    if (opts.output) boundPipeDrain(child, opts.output);
+    const drained = Promise.all([
+      capturePipe(child.stdout, false, append, opts.output),
+      capturePipe(child.stderr, true, append, opts.output),
+    ]);
     child.on("error", (err) => {
-      job.status = "failed";
-      job.finishedAt = Date.now();
       append(Buffer.from("\n[spawn error] " + err.message));
-      this.evictFinished();
+      this.settle(job, "failed");
     });
-    child.on("close", (code) => {
-      if (job.status !== "killed") {
-        job.exitCode = code ?? 1;
-        job.status = code === 0 ? "done" : "failed";
-        job.finishedAt = Date.now();
+    const stored = drained.then(async () => {
+      if (opts.output) {
+        job.resultRef = await opts.output.finish();
+        job.lookupFailed = !job.resultRef && (job.truncated || job.output.length > 8_000);
       }
-      this.evictFinished();
-      this.onChange?.();
     });
-    this.onChange?.();
-    return cleanup;
+    child.on("close", async (code) => {
+      await stored;
+      this.settle(job, code === 0 ? "done" : "failed", code ?? 1);
+    });
+    this.notify(this.onChange);
+    return opts.output ? Promise.all([cleanup, stored]).then(() => {}) : cleanup;
   }
 
   get(id: string): Job | undefined {
@@ -212,10 +372,7 @@ export class JobManager {
       job.cancelQueue?.();
       delete job.waitReason;
     } else if (job.status !== "running" || !job.child?.kill("SIGKILL")) return false;
-    job.status = "killed";
-    job.finishedAt = Date.now();
-    this.evictFinished();
-    this.onChange?.();
+    this.settle(job, "killed");
     return true;
   }
 
@@ -231,19 +388,34 @@ export class JobManager {
   }
 
   async killAll(): Promise<void> {
+    for (const cancel of this.foregroundCancels) cancel();
     for (const job of this.jobs.values()) {
       if (job.status === "running" || job.status === "queued") this.kill(job.id);
     }
     await Promise.all(this.pending);
   }
 
-  async waitFor(id: string, timeoutMs: number): Promise<Job | undefined> {
+  async waitFor(id: string, timeoutMs: number, signal?: AbortSignal): Promise<Job | undefined> {
     const job = this.jobs.get(id);
     if (!job) return undefined;
-    const started = Date.now();
-    while ((job.status === "running" || job.status === "queued") && Date.now() - started < timeoutMs) {
-      await new Promise((r) => setTimeout(r, 100));
-    }
+    if (job.finishedAt !== undefined || !(timeoutMs > 0)) return job;
+    signal?.throwIfAborted();
+    await new Promise<void>((resolve, reject) => {
+      const listeners = this.waiters.get(job) ?? new Set<() => void>();
+      this.waiters.set(job, listeners);
+      const done = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        listeners.delete(done);
+        if (!listeners.size) this.waiters.delete(job);
+        if (signal?.aborted) reject(signal.reason);
+        else resolve();
+      };
+      const abort = () => done();
+      const timer = setTimeout(done, Math.min(timeoutMs, 2_147_483_647));
+      listeners.add(done);
+      signal?.addEventListener("abort", abort, { once: true });
+    });
     return job;
   }
 }
@@ -262,5 +434,6 @@ export function formatJob(job: Job, full = false): string {
   const safe = redactSecrets(job.output);
   const body = full ? safe : safe.slice(-8000);
   const note = job.truncated ? "\n[output truncated]" : "";
-  return head + "\n" + (body.trim() || "(no output yet)") + note;
+  const lookup = job.resultRef ? resultHint(job.resultRef) : job.lookupFailed ? "\n[Long output could not be saved for lookup.]" : "";
+  return head + "\n" + (body.trim() || "(no output yet)") + note + lookup;
 }

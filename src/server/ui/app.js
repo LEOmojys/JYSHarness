@@ -485,7 +485,12 @@ function renderTurnStatus(running, queued) {
 }
 
 function renderState(next) {
+  if (state?.sessionId !== next.sessionId) {
+    showJobNotice("");
+    liveTools.clear();
+  }
   state = next;
+  renderForegroundActions(next.sessionId, next.foreground);
   $("brandSub").textContent = next.provider + " · " + next.sessionId.slice(-6);
   $("sessionTitle").textContent = next.title || "新会话";
   $("modelTag").textContent = next.model;
@@ -628,9 +633,7 @@ function thinkingBlock(live) {
   return live.thinking;
 }
 
-function selForTool(id) {
-  return "[data-tool-id=" + JSON.stringify(String(id)) + "]";
-}
+const liveTools = new Map();
 
 // 流式增量必须节流：模型一次回复可能有上万个 delta，思考过程甚至十几万字符。
 // 每个 delta 都把累计文本整段写回 DOM 是 O(n²)，主线程会被拖死（表现为"卡死无响应"）。
@@ -682,6 +685,7 @@ function handleEvent(ev) {
       break;
     case "turn_queued":
     case "turn_start":
+      liveTools.clear();
       liveUsageSeen = { input: 0, output: 0, read: 0, create: 0 };
       if (state) {
         state.running = true;
@@ -716,14 +720,21 @@ function handleEvent(ev) {
       }
       liveText = null;
       break;
-    case "tool_start":
-      $("transcript").appendChild(toolCard(ev.name, ev.input, null, undefined, ev.id));
+    case "tool_start": {
+      const card = toolCard(ev.name, ev.input, null, undefined, ev.id);
+      liveTools.set(ev.id, { card, input: ev.input });
+      $("transcript").appendChild(card);
       scrollToBottom();
       break;
+    }
     case "tool_end": {
-      const card = document.querySelector(selForTool(ev.id));
-      const fresh = toolCard(ev.name, {}, ev.result, ev.durationMs, ev.id);
-      if (card) card.replaceWith(fresh);
+      const { card, input } = liveTools.get(ev.id) || {};
+      liveTools.delete(ev.id);
+      const fresh = toolCard(ev.name, input || {}, ev.result, ev.durationMs, ev.id);
+      if (card?.isConnected) {
+        if (card.classList.contains("open")) fresh.classList.add("open");
+        card.replaceWith(fresh);
+      }
       else $("transcript").appendChild(fresh);
       scrollToBottom();
       break;
@@ -735,9 +746,19 @@ function handleEvent(ev) {
       if (state) state.todos = ev.todos;
       if (activePanel === "todos") renderPanel();
       break;
+    case "foreground":
+      if (state) {
+        state.foreground = ev.foreground || [];
+        renderForegroundActions(state.sessionId, state.foreground);
+      }
+      break;
     case "jobs":
       if (state) state.jobs = ev.jobs;
       if (activePanel === "jobs") renderPanel();
+      break;
+    case "job_finished":
+      if (state) showJobNotice(ev.id + " " + (JOB_STATUS_LABEL[ev.status] || ev.status) +
+        (ev.exitCode == null ? "" : " · 退出码 " + ev.exitCode));
       break;
     case "permission_request":
       showPermission(ev);
@@ -799,6 +820,7 @@ function handleEvent(ev) {
       break;
     }
     case "turn_end":
+      liveTools.clear();
       liveText = null;
       $("stopBtn").classList.add("hidden");
       $("sendBtn").disabled = false;

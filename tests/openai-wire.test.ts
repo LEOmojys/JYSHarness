@@ -7,6 +7,7 @@ import { userMessage } from "../src/core/types.ts";
 import { ProviderError } from "../src/providers/types.ts";
 import { AnthropicProvider } from "../src/providers/anthropic.ts";
 import { summarizeTranscript } from "../src/context/compaction.ts";
+import { prepareCall } from "../src/tools/registry.ts";
 
 /** 起一个只会吐 SSE 的假 /chat/completions，块按真实实现的分片方式切。 */
 async function withServer(
@@ -75,6 +76,38 @@ async function collect(p: OpenAIProvider) {
   }
   return events;
 }
+
+test("malformed streamed arguments never reach even a zero-argument tool", async () => {
+  const fragment = '{"private":"unfinished';
+  for (const api of ["openai", "anthropic"]) {
+    const frames = api === "openai" ? [
+      { choices: [{ delta: { tool_calls: [{ index: 0, id: "t1", function: { name: "Report", arguments: fragment } }] } }] },
+      { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+    ] : [
+      { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "t1", name: "Report", input: {} } },
+      { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: fragment } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "tool_use" } },
+    ];
+    await withServer(frames.map(frame => "data: " + JSON.stringify(frame) + "\n\n"), async ([port]) => {
+      const provider = api === "openai" ? providerFor(port) :
+        new AnthropicProvider({apiKey:"fake",baseUrl:"http://127.0.0.1:" + port});
+      let checked = false;
+      for await (const event of provider.stream({
+        model:"test", system:"test", messages:[userMessage("report")], tools:[], maxTokens:100,
+      })) {
+        if (event.type !== "done") continue;
+        const block = event.message.content[0];
+        assert.ok(block.type === "tool_use");
+        assert.doesNotMatch(JSON.stringify(block), /unfinished/);
+        const prepared = prepareCall({ get: () => assert.fail("lookup was reached"), names: () => [] }, block);
+        assert.match(prepared.validationError ?? "", /JSON object/);
+        checked = true;
+      }
+      assert.ok(checked);
+    });
+  }
+});
 
 test("openai wire: text deltas stream and end with one assistant message", async () => {
   const chunks = [

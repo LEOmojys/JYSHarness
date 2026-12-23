@@ -1,10 +1,10 @@
 import { MAX_PAGE, readPage, searchText } from "./textWindow.ts";
-import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { readdirSync, statSync } from "node:fs";
+import { mkdir, open, readFile, stat, unlink } from "node:fs/promises";
+import { readdirSync, renameSync, statSync, type Stats } from "node:fs";
 import path from "node:path";
 import { guardPath, isInside, realResolve } from "../sandbox/paths.ts";
 import { num, str, bool, type Tool, type ToolContext } from "./types.ts";
-import { lookupRead, storeRead } from "../util/readCache.ts";
+import { fileVersion, lookupRead, storeRead } from "../util/readCache.ts";
 import { protectedRead } from "../sandbox/readPolicy.ts";
 import { restrictedSearchPath } from "../permissions/rules.ts";
 import { REDACTED, redactSecrets } from "../util/redact.ts";
@@ -18,16 +18,33 @@ let tmpSeq = 0;
  *
  * 直接 writeFile 在中途崩溃/断电时会把目标文件截断成半截内容；检查点只存在内存里，
  * 进程没了就跟着没了 —— 等于"改坏了还退不回去"。同目录 rename 是原子的。
- * 个别环境（杀软/句柄占用）rename 会失败，此时退回直写：可用性优先于原子性。
+ * 临时文件异步写入，最终版本核对和替换之间不让出事件循环。替换失败时保留原文件。
  */
-async function writeFileAtomic(abs: string, content: string): Promise<void> {
+async function writeFileAtomic(abs: string, content: string, before: Stats | null, ctx: ToolContext) {
   const tmp = path.join(path.dirname(abs), "." + path.basename(abs) + ".jys-tmp-" + process.pid + "-" + ++tmpSeq);
-  await writeFile(tmp, content, "utf8");
+  const handle = await open(tmp, "wx", before ? before.mode & 0o777 : undefined);
+  let committed = false;
   try {
-    await rename(tmp, abs);
-  } catch {
-    await writeFile(abs, content, "utf8");
-    await unlink(tmp).catch(() => {});
+    try {
+      await handle.writeFile(content, { encoding: "utf8", signal: ctx.signal });
+      if (before && process.platform !== "win32") await handle.chmod(before.mode & 0o777);
+    } finally {
+      await handle.close();
+    }
+    ctx.signal?.throwIfAborted();
+    if (ctx.checkApproval?.() === false) throw new Error("Permission or target changed before file commit.");
+    const current = statSync(abs, {throwIfNoEntry:false});
+    if ((current ? fileVersion(current) : null) !== (before ? fileVersion(before) : null)) {
+      throw new Error("File changed during edit. Read it again before retrying.");
+    }
+    ctx.checkpoints?.record(abs);
+    renameSync(tmp, abs);
+    committed = true;
+    const version = fileVersion(statSync(abs));
+    ctx.onFileCommit?.(abs, version);
+    return [{path:abs,version}];
+  } finally {
+    if (!committed) await unlink(tmp).catch(() => {});
   }
 }
 
@@ -74,12 +91,15 @@ export const ReadTool: Tool = {
     ctx.signal?.throwIfAborted();
     const targeted = column > 1 && limit === 1;
     const maxPage = Math.min(targeted ? 2048 : MAX_PAGE, Math.max(2, (ctx.resultBudget ?? 50_000) - abs.length - 256));
-    const cached = lookupRead(abs,offset,limit,info.mtimeMs,info.size,column,maxPage);
-    if (cached) return { content:cached.content, metadata:{ lines:cached.total, cached:true, next:cached.next } };
+    const version = fileVersion(info);
+    const observations = [{path:abs,version}];
+    const cached = lookupRead(abs,offset,limit,info.mtimeMs,info.size,column,maxPage,version);
+    if (cached) return { content:cached.content, metadata:{ observations, lines:cached.total, cached:true, next:cached.next } };
     try {
       const page = await readPage(abs,info.size,offset,limit,column,ctx.signal,maxPage);
-      storeRead({path:abs,offset,limit,column,maxPage,mtimeMs:info.mtimeMs,size:info.size,...page});
-      return { content:page.content, metadata:{ lines:page.total, next:page.next } };
+      if (fileVersion(await stat(abs)) !== version) return {content:"File changed while reading. Read it again.",isError:true};
+      storeRead({path:abs,offset,limit,column,maxPage,version,mtimeMs:info.mtimeMs,size:info.size,...page});
+      return { content:page.content, metadata:{ observations, lines:page.total, next:page.next } };
     } catch (e) {
       if (ctx.signal?.aborted) throw e;
       return { content:"Error reading file: " + String(e), isError:true };
@@ -106,7 +126,13 @@ export const WriteTool: Tool = {
     const raw = str(input, "file_path");
     const abs = realResolve(path.isAbsolute(raw) ? raw : path.resolve(ctx.cwd, raw));
     const content = str(input, "content");
-    const info = await stat(abs).catch(() => null);
+    const info = await stat(abs).catch(err => {
+      if (err.code === "ENOENT") return null;
+      throw err;
+    });
+    if (info && !info.isFile()) return {content:"Error: expected a regular file",isError:true};
+    const blocked = ctx.checkFileVersion?.(abs, info ? fileVersion(info) : null);
+    if (blocked) return {content:blocked,isError:true,metadata:{observationBlocked:true}};
     if (info && info.size > 5_000_000) {
       return { content: "Blocked: cannot overwrite a file larger than 5MB from a partial read. Write to a new file.", isError: true };
     }
@@ -116,12 +142,11 @@ export const WriteTool: Tool = {
         return { content: "Blocked: masked values cannot replace credentials. Use Edit on non-sensitive lines.", isError: true };
       }
     }
-    ctx.checkpoints?.record(abs);
     await mkdir(path.dirname(abs), { recursive: true });
-    await writeFileAtomic(abs, content);
+    const observations = await writeFileAtomic(abs, content, info, ctx);
     return {
       content: "Wrote " + Buffer.byteLength(content, "utf8") + " bytes to " + abs,
-      metadata: { bytes: Buffer.byteLength(content, "utf8") },
+      metadata: { observations, bytes: Buffer.byteLength(content, "utf8") },
     };
   },
 };
@@ -170,6 +195,9 @@ export const EditTool: Tool = {
     const abs = realResolve(path.isAbsolute(raw) ? raw : path.resolve(ctx.cwd, raw));
     const info = await stat(abs).catch(() => null);
     if (!info) return { content: "Error: file not found: " + abs, isError: true };
+    if (!info.isFile()) return {content:"Error: expected a regular file",isError:true};
+    const blocked = ctx.checkFileVersion?.(abs, fileVersion(info));
+    if (blocked) return {content:blocked,isError:true,metadata:{observationBlocked:true}};
     // 和 Write 一样设上限：没有 stat/上限时，Edit 一个 2GB 日志会先把进程读爆
     //（checkpoints.record 与 commitCall 还会各整读一遍）。
     if (info.size > 5_000_000) {
@@ -215,6 +243,11 @@ export const EditTool: Tool = {
       if (count > 1 && !bool(edit, "replace_all", false)) {
         return { content: "Error: " + label + "old_string appears " + count + " times. Add more context, or set replace_all=true.", isError: true };
       }
+      // Check before split/join: a short search term can amplify a small edit into gigabytes.
+      if (count > 1 && replacement.length > matchOld.length &&
+          updated.length + count * (replacement.length - matchOld.length) > 5_000_000) {
+        return {content:"Error: replace_all would exceed the editing limit. Narrow the match.",isError:true};
+      }
       const lineNo = updated.slice(0, firstIdx).split("\n").length;
       updated = updated.split(matchOld).join(replacement);
       total += count;
@@ -223,11 +256,10 @@ export const EditTool: Tool = {
       snippets.push(label + "around line " + lineNo + ":\n" +
         nearby.map((line, i) => String(start + i + 1).padStart(5) + "\t" + line).join("\n"));
     }
-    ctx.checkpoints?.record(abs);
-    await writeFileAtomic(abs, hadBom ? "\uFEFF" + updated : updated);
+    const observations = await writeFileAtomic(abs, hadBom ? "\uFEFF" + updated : updated, info, ctx);
     return {
       content: "Updated " + abs + " (" + total + " replacement" + (total > 1 ? "s" : "") + ") " + snippets.join("\n\n"),
-      metadata: { replacements: total },
+      metadata: { observations, replacements: total },
     };
   },
 };
@@ -373,7 +405,7 @@ export const GrepTool: Tool = {
       : null;
     const hits: string[] = [];
     const excerpts: string[] = [];
-    const observations: { path: string; mtimeMs: number; size: number }[] = [];
+    const observations: { path: string; version: string }[] = [];
     const hitLimit = Math.min(35_000, (ctx.resultBudget ?? 50_000) - 512);
     let usedChars = 0;
     let omitted = false, skipped = 0, hitChars = 0;
@@ -402,7 +434,7 @@ export const GrepTool: Tool = {
         usedChars += excerpt.length+2;
         excerpts.push(excerpt);
         if (result.incomplete) omitted = true;
-        else observations.push({path:path.resolve(file),mtimeMs:st.mtimeMs,size:st.size});
+        else observations.push({path:path.resolve(file),version:fileVersion(st)});
       } catch(e) {
         if (ctx.signal?.aborted) throw e;
         if (isFileTarget) return {content:"Error searching file: "+String(e),isError:true};

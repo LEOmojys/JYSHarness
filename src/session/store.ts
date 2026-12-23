@@ -11,6 +11,7 @@ import { lstat, appendFile, mkdir, readFile, readdir, unlink, writeFile } from "
 import { existsSync } from "node:fs";
 import path from "node:path";
 import type { Message } from "../core/types.ts";
+import { ResultArchive } from "./toolResults.ts";
 
 export interface SessionMeta {
   id: string;
@@ -37,6 +38,10 @@ export class SessionStore {
     this.dir = dir;
   }
 
+  results(sessionId: string, workspaceRoot: string): ResultArchive {
+    return new ResultArchive(this.dir, sessionId, workspaceRoot);
+  }
+
   /**
    * 目录不存在就建。
    *
@@ -54,6 +59,12 @@ export class SessionStore {
 
   private file(id: string): string {
     return path.join(this.dir, id + ".jsonl");
+  }
+
+  /** Unresolved mutations survive transcript compaction and restart. */
+  operationFile(id: string, key: string): string {
+    if (!/^[a-zA-Z0-9_-]+$/.test(id) || !/^[a-f0-9]{64}$/.test(key)) throw Error("Invalid operation key");
+    return path.join(this.dir, id + ".operation-" + key);
   }
 
   /**
@@ -207,6 +218,7 @@ export class SessionStore {
    */
   async remove(sessionId: string): Promise<boolean> {
     await this.init();
+    await this.results(sessionId, this.dir).clear();
     let removed = false;
     try {
       await unlink(this.file(sessionId));
@@ -217,7 +229,7 @@ export class SessionStore {
     try {
       const files = await readdir(this.dir);
       for (const f of files) {
-        if (f.startsWith(sessionId + ".transcript-")) {
+        if (f.startsWith(sessionId + ".transcript-") || f.startsWith(sessionId + ".operation-")) {
           await unlink(path.join(this.dir, f)).catch(() => {});
         }
       }

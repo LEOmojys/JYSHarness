@@ -41,9 +41,59 @@ test("UI jobs: display queue reason and cancel using the displayed session and j
     },
   });
   render(el(), "session-a", [{ id: "job_1", status: "queued", command: "npm test", waitReason: "会话后台任务已达上限 3" }]);
-  assert.deepEqual(labels, ["排队中", "npm test", "取消排队", "会话后台任务已达上限 3"]);
+  assert.deepEqual(labels, ["排队中", "job_1 · npm test", "取消排队", "会话后台任务已达上限 3"]);
   await click();
   assert.deepEqual(sent, { action: "kill", id: "job_1", session: "session-a" });
+});
+
+test("UI foreground handoff confirms the command and ignores stale sessions", async () => {
+  const state = { sessionId: "first" };
+  const sent: unknown[] = [];
+  let confirm!: { text: string; onOk: () => Promise<void> };
+  const labels: string[] = [];
+  const box = { replaceChildren() {}, appendChild() {}, classList: { toggle() {} } };
+  let click!: () => void;
+  const render = runInNewContext(source + "\n;renderForegroundActions", {
+    state, $: () => box, el: (_tag: string, _cls: string, label: string) => labels.push(label),
+    button: (_: string, label: string, fn: () => void) => {
+      if (label === "转到后台") click = fn;
+      return { remove() {} };
+    },
+    confirmDialog: (data: typeof confirm) => { confirm = data; },
+    fetch: async (_: string, req: { body: string }) => {
+      sent.push(JSON.parse(req.body));
+      return { ok: false, json: async () => ({ error: "已达上限" }) };
+    },
+  });
+  render("first", [{ id: "run-a", command: "npm test" }]);
+  click();
+  assert.match(confirm.text, /超时[\s\S]*npm test/);
+  state.sessionId = "second";
+  await confirm.onOk();
+  assert.equal(sent.length, 0);
+  state.sessionId = "first";
+  click();
+  await Promise.all([confirm.onOk(), confirm.onOk()]);
+  assert.deepEqual(sent, [{ action: "background", session: "first", id: "run-a" }]);
+  assert.deepEqual(labels, ["已达上限"]);
+});
+
+test("UI approvals: uncertain retries warn of duplicate effects and focus denial", () => {
+  const script = readFileSync(new URL("../src/server/ui/permission.js", import.meta.url), "utf8");
+  const elements: Record<string, any> = {};
+  let focused = "";
+  const show = runInNewContext(script + "\n;showPermission", {
+    $: (id: string) => elements[id] ??= { classList: { remove() {} }, focus() { focused = id; } },
+    permissionReasonText: () => "generic approval",
+  });
+  show({ id: "retry", toolName: "CreateTicket", decision: {
+    reason: "uncertain_retry", canRemember: false, message: "重试可能重复写入",
+  } });
+  assert.match(elements.permTitle.textContent, /确认重试/);
+  assert.match(elements.permReason.textContent, /重复写入/);
+  assert.equal(elements.taskBtn.hidden, true);
+  assert.equal(elements.alwaysBtn.hidden, true);
+  assert.equal(focused, "denyBtn");
 });
 
 test("UI approvals: delayed acknowledgements and cancellations leave other sessions visible", async () => {

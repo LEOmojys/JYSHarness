@@ -432,7 +432,7 @@ test("breaker: a failing tool is short-circuited inside the real loop", async ()
   assert.match(String(ends[ends.length - 1].result.content), /paused for/);
 });
 
-test("mcp: a dead server is restarted once and the call is retried", async () => {
+test("mcp: reconnect before dispatch to a dead server, sending only once", async () => {
   const { callWithReconnect } = await import("../src/mcp/tools.ts");
   let alive = false;
   let restarts = 0;
@@ -451,7 +451,7 @@ test("mcp: a dead server is restarted once and the call is retried", async () =>
   });
   assert.equal(result, "ok");
   assert.equal(restarts, 1);
-  assert.equal(attempts, 2);
+  assert.equal(attempts, 1);
 });
 
 test("mcp: a live server's error is surfaced, not restarted", async () => {

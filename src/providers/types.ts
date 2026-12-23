@@ -1,4 +1,17 @@
-import type { AssistantMessage, Message } from "../core/types.ts";
+import type { AssistantMessage, Message, ToolUseBlock } from "../core/types.ts";
+
+/** Keep the call ID for error feedback, but never persist partial JSON as tool arguments. */
+export function parseToolInput(json: string, initial: unknown = {}): Pick<ToolUseBlock, "input" | "inputError"> {
+  try {
+    const value: unknown = json ? JSON.parse(json) : initial;
+    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+      return { input: value as Record<string, unknown> };
+    }
+  } catch {
+    // Do not include potentially sensitive argument fragments in the error.
+  }
+  return { input: {}, inputError: "Invalid tool arguments. Send a complete JSON object." };
+}
 
 /** Minimal JSON-Schema subset sufficient for tool inputs. */
 export interface JSONSchema {

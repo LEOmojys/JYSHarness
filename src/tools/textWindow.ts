@@ -1,57 +1,10 @@
 import { createReadStream } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { redactSecrets, REDACTED, sensitiveField } from "../util/redact.ts";
+import { LineMask } from "../util/redact.ts";
 
 export const STREAM_BYTES = 2_000_000;
 const MAX_LINE = 32 * 1024 * 1024;
 export const MAX_PAGE = 48_000;
-
-function closeQuote(line: string, start: number, quote: string) {
-  for (let i = start; i < line.length; i++) {
-    if (line[i] === "\\") i++;
-    else if (line[i] === quote) return i;
-  }
-  return -1;
-}
-
-// Mask from the beginning, even when reading an offset inside a quoted
-// dotenv value or a PEM block. No raw input reaches the page cache.
-class LineMask {
-  private until = "";
-  private quote = "";
-
-  apply(raw: string): string {
-    let line = raw;
-    let prefix = "";
-    if (this.quote) {
-      const end = closeQuote(line, 0, this.quote);
-      if (end < 0) return REDACTED;
-      prefix = REDACTED + this.quote;
-      this.quote = "";
-      line = line.slice(end + 1);
-    }
-    const field = /^[ \t]*(?:export[ \t]+)?([\w.-]{1,128})[ \t]*[:=][ \t]*(["'])/.exec(line);
-    if (!this.until && field && sensitiveField(field[1]) && closeQuote(line, field[0].length, field[2]) < 0) {
-      this.quote = field[2];
-      return prefix + field[0] + REDACTED;
-    }
-    while (true) {
-      if (this.until) {
-        const end = line.indexOf(this.until);
-        if (end < 0) return prefix + REDACTED;
-        line = line.slice(end + this.until.length);
-        prefix += REDACTED;
-        this.until = "";
-      }
-      const pem = /-----BEGIN ([A-Z0-9 ]{0,32}PRIVATE KEY)-----/.exec(line);
-      if (!pem) break;
-      prefix += redactSecrets(line.slice(0, pem.index));
-      this.until = "-----END " + pem[1] + "-----";
-      line = line.slice(pem.index + pem[0].length);
-    }
-    return prefix + redactSecrets(line);
-  }
-}
 
 type Batch = { lines: string[]; total?: number };
 async function* batches(file:string, size:number, signal: AbortSignal): AsyncGenerator<Batch> {

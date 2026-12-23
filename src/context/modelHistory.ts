@@ -1,5 +1,5 @@
 import type { Message, ToolResultBlock } from "../core/types.ts";
-import { diagnostics } from "../util/excerpts.ts";
+import { diagnostics, lookupHint } from "../util/excerpts.ts";
 import { redactSecrets } from "../util/redact.ts";
 
 /** Older sessions may contain raw results. Keep the original transcript intact. */
@@ -14,14 +14,14 @@ export function sanitizeToolHistory(messages: Message[]): Message[] {
 // Retire four batches together, leaving 4–7 recent batches intact. This keeps
 // the projected prefix stable between retirements so it can still be cached.
 const RETIRE_BATCH = 4;
-const VERBOSE_TOOLS = new Set(["Read", "Grep", "Glob", "Bash", "JobOutput"]);
+const VERBOSE_TOOLS = new Set(["Read", "Grep", "Glob", "Bash", "JobOutput", "ReadToolResult"]);
 const EXCERPT_LIMIT = 1_200;
 const FAILURE_LIMIT = 3_600;
 
 function excerpt(result: ToolResultBlock, tool: string, emergency = false): ToolResultBlock {
   const original = result.content;
   // Bash transcripts also encode the exit status in the output itself.
-  const failed = result.is_error || /^(?:exit_code=-?[1-9]\d*\b|exit_code=null\b)/.test(original);
+  const failed = result.is_error || /^(?:exit_code=(?:-?[1-9]\d*|null)|job_id=\S+ status=failed)\b/.test(original);
   const limit = failed ? FAILURE_LIMIT : EXCERPT_LIMIT;
   if (original.length <= limit) return result;
 
@@ -58,7 +58,7 @@ export function projectModelHistory(messages: Message[], opts: { overflow?: bool
       if (block.type !== "tool_result") return block;
       const name = tools.get(block.tool_use_id);
       tools.delete(block.tool_use_id);
-      if (!name || !VERBOSE_TOOLS.has(name)) return block;
+      if (!name || (!VERBOSE_TOOLS.has(name) && !lookupHint(block.content))) return block;
       const short = excerpt(block, name, opts.overflow);
       if (short !== block) changed = true;
       return short;

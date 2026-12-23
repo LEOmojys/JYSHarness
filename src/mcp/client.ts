@@ -33,7 +33,6 @@ export interface McpCallResult {
 interface Pending {
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
-  timer: NodeJS.Timeout;
 }
 
 /** 握手/列举用短超时；工具调用用长超时（对齐工具层的 timeoutMs）。 */
@@ -84,7 +83,6 @@ export class McpClient {
     child.on("error", (err) => {
       this.closed = true;
       for (const [, p] of this.pending) {
-        clearTimeout(p.timer);
         p.reject(err instanceof Error ? err : new Error(String(err)));
       }
       this.pending.clear();
@@ -92,7 +90,6 @@ export class McpClient {
     child.on("close", () => {
       this.closed = true;
       for (const [, p] of this.pending) {
-        clearTimeout(p.timer);
         p.reject(new Error("MCP server " + name + " exited"));
       }
       this.pending.clear();
@@ -171,10 +168,8 @@ export class McpClient {
       } catch {
         continue;
       }
-      if (typeof msg.id === "number" && this.pending.has(msg.id)) {
+      if (typeof msg?.id === "number" && !msg.method && this.pending.has(msg.id)) {
         const p = this.pending.get(msg.id)!;
-        clearTimeout(p.timer);
-        this.pending.delete(msg.id);
         if (msg.error) p.reject(new Error(msg.error.message ?? JSON.stringify(msg.error)));
         else p.resolve(msg.result);
       }
@@ -185,7 +180,6 @@ export class McpClient {
   private fail(err: Error): void {
     this.closed = true;
     for (const [, p] of this.pending) {
-      clearTimeout(p.timer);
       p.reject(err);
     }
     this.pending.clear();
@@ -201,19 +195,31 @@ export class McpClient {
     this.child.stdin!.write(JSON.stringify(payload) + "\n");
   }
 
-  private request(method: string, params: unknown, timeoutMs = HANDSHAKE_TIMEOUT_MS): Promise<unknown> {
+  private request(method: string, params: unknown, timeoutMs = HANDSHAKE_TIMEOUT_MS, signal?: AbortSignal): Promise<unknown> {
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      signal?.throwIfAborted();
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         this.pending.delete(id);
-        reject(new Error("MCP request timed out after " + Math.round(timeoutMs / 1000) + "s: " + method));
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      };
+      const cancel = (reason: string) => {
+        cleanup();
+        if (method === "tools/call") this.notify("notifications/cancelled", {requestId:id, reason});
+        reject(new Error(reason));
+      };
+      const onAbort = () => cancel("MCP request aborted");
+      const timer = setTimeout(() => cancel("MCP request timed out after " + timeoutMs + "ms: " + method), timeoutMs);
+      this.pending.set(id, {
+        resolve: value => { cleanup(); resolve(value); },
+        reject: err => { cleanup(); reject(err); },
+      });
+      signal?.addEventListener("abort", onAbort, {once:true});
       try {
         this.send({ jsonrpc: "2.0", id, method, params });
       } catch (err) {
-        clearTimeout(timer);
-        this.pending.delete(id);
+        cleanup();
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -238,8 +244,13 @@ export class McpClient {
     toolName: string,
     args: Record<string, unknown>,
     timeoutMs = CALL_TIMEOUT_MS,
+    signal?: AbortSignal,
+    operationId?: string,
   ): Promise<McpCallResult> {
-    const result = (await this.request("tools/call", { name: toolName, arguments: args }, timeoutMs)) as {
+    // Opt-in for servers which implement idempotency. Do not alter tool arguments.
+    const params = { name: toolName, arguments: args,
+      ...(operationId ? { _meta: { "jysharness/operationId": operationId } } : {}) };
+    const result = (await this.request("tools/call", params, timeoutMs, signal)) as {
       content?: { type: string; text?: string }[];
       isError?: boolean;
     };
@@ -256,6 +267,7 @@ export class McpClient {
    */
   close(): void {
     this.closed = true;
+    for (const p of this.pending.values()) p.reject(new Error("MCP client closed"));
     try {
       this.child.stdin?.end();
     } catch {

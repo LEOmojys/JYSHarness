@@ -460,6 +460,9 @@ select { background: var(--panel-2); color: var(--text); border: 1px solid var(-
 .composer textarea { border: 0; background: white; min-height: 46px; padding: 6px; }
 .composer-actions { margin-top: 4px; }
 .composer-actions #attachBtn { margin-right: auto; }
+.job-notice { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; padding: 0 4px 6px; }
+.job-notice .ghost { font-size: 12px; padding: 3px 6px; }
+.job-notice .ghost:first-of-type { margin-left: auto; }
 .primary, .danger { border-radius: 9px; }
 .modal, .drawer, .palette-box, .stats-pop { background: white; }
 @media (min-width: 921px) { .app { grid-template-columns: 248px minmax(0, 1fr); } }

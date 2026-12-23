@@ -16,7 +16,7 @@ export function stableKey(value: unknown): string {
         .reduce<Record<string, unknown>>((acc, k) => {
           acc[k] = walk(obj[k]);
           return acc;
-        }, {});
+        }, Object.create(null));
     }
     return v;
   };
@@ -28,17 +28,45 @@ export async function mapWithLimit<T, R>(
   limit: number,
   fn: (item: T, index: number) => Promise<R>,
 ): Promise<R[]> {
-  if (items.length === 0) return [];
-  const size = Math.max(1, Math.min(limit, items.length));
   const results = new Array<R>(items.length);
-  let cursor = 0;
-  const workers = Array.from({ length: size }, async () => {
-    while (true) {
-      const index = cursor++;
-      if (index >= items.length) return;
-      results[index] = await fn(items[index], index);
-    }
-  });
-  await Promise.all(workers);
+  for await (const { index, value } of asCompleted(items, limit, fn)) results[index] = value;
   return results;
+}
+
+/** Stream completions while workers continue filling slots. Closing the
+ * iterator stops new work and waits for already started mutations to settle. */
+export async function* asCompleted<T, R>(
+  items: T[], limit: number, run: (item: T, index: number) => Promise<R>,
+): AsyncGenerator<{ item: T; index: number; value: R }> {
+  const ready: { item: T; index: number; value: R }[] = [];
+  let wake: (() => void) | undefined;
+  let next = 0, delivered = 0, stopped = false;
+  let failure: unknown;
+  const worker = async () => {
+    while (!stopped && next < items.length) {
+      const index = next++;
+      const item = items[index]!;
+      try {
+        ready.push({ item, index, value: await run(item, index) });
+      } catch (err) {
+        if (stopped) return;
+        stopped = true;
+        failure = err;
+      }
+      wake?.();
+    }
+  };
+  const workers = Array.from({ length: Math.max(1, Math.min(limit || 1, items.length)) }, worker);
+  try {
+    while (delivered < items.length) {
+      if (!ready.length && !stopped) await new Promise<void>(resolve => { wake = resolve; });
+      wake = undefined;
+      if (stopped) throw failure;
+      yield ready.shift()!;
+      delivered++;
+    }
+  } finally {
+    stopped = true;
+    await Promise.all(workers);
+  }
 }

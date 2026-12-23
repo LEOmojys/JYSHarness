@@ -12,6 +12,8 @@ export type ToolUseBlock = {
   id: string;
   name: string;
   input: Record<string, unknown>;
+  /** A malformed wire payload must never be treated as a valid zero-argument call. */
+  inputError?: string;
 };
 
 export type ToolResultBlock = {

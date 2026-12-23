@@ -43,6 +43,7 @@ export type PermissionReason =
   | "hook_ask"
   | "tool_check_deny"
   | "tool_check_ask"
+  | "uncertain_retry"
   | "rule_allow"
   | "mode_bypass"
   | "mode_accept_edits"

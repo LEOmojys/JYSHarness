@@ -301,7 +301,7 @@ export class PluginHost {
       call: async (input: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> => {
         try {
           // ctx.signal 是会话的取消信号：用户点停止时，子进程里的插件也会一起停
-          const context = { cwd: ctx.cwd, workspaceRoot: ctx.workspaceRoot, sandbox: ctx.sandbox, depth: ctx.depth };
+          const context = { cwd: ctx.cwd, workspaceRoot: ctx.workspaceRoot, sandbox: ctx.sandbox, depth: ctx.depth, operationId: ctx.operationId };
           const out = await this.request("tool.call", { toolName: t.name, input, context }, timeoutFor("tool"), ctx.signal);
           const r = out as { content?: string; isError?: boolean; metadata?: Record<string, unknown> };
           return { content: r.content ?? "", isError: Boolean(r.isError), metadata: r.metadata };
@@ -310,6 +310,7 @@ export class PluginHost {
           return {
             content: "[插件 " + pluginId + " 执行失败] " + (err instanceof Error ? err.message : String(err)),
             isError: true,
+            metadata: { outcomeUnknown: true },
           };
         }
       },

@@ -14,7 +14,7 @@
  *      否则一个孤立的 tool_result 就是 400。
  */
 import type { Message, TextBlock, ToolResultBlock, Usage } from "../core/types.ts";
-import { diagnostics } from "../util/excerpts.ts";
+import { diagnostics, lookupHint } from "../util/excerpts.ts";
 import { redactSecrets } from "../util/redact.ts";
 import { foldProse, groupMaterial, missingEvidence } from "./summaryMaterial.ts";
 import { getText } from "../core/types.ts";
@@ -154,12 +154,14 @@ export function microcompact(
     let changed = false;
     const content = m.content.map((b) => {
       if (b.type === "tool_result" && b.content.length > maxResult) {
+        const ref = lookupHint(b.content);
         changed = true;
         stubbed++;
         const stub: ToolResultBlock = {
           type: "tool_result",
           tool_use_id: b.tool_use_id,
-          content: "[earlier tool output elided by compaction: " + b.content.length + " chars]\n" + diagnostics(redactSecrets(b.content), 220),
+          content: "[earlier tool output elided by compaction: " + b.content.length + " chars]\n" +
+            diagnostics(redactSecrets(b.content), 220) + ref,
           is_error: b.is_error,
         };
         return stub;
@@ -181,9 +183,9 @@ export function microcompact(
 }
 
 /** Fallback: use the same pinned messages and tool boundaries as the summary. */
-export function snip(messages: Message[], keepRecent: number): { messages: Message[]; dropped: number } {
-  if (messages.length <= keepRecent + 2) return { messages, dropped: 0 };
-  const split = splitForSummary(messages, keepRecent);
+export function snip(messages: Message[], keepRecent: number, tailBudget = Infinity): { messages: Message[]; dropped: number } {
+  if (!Number.isFinite(tailBudget) && messages.length <= keepRecent + 2) return { messages, dropped: 0 };
+  const split = splitForSummary(messages, keepRecent, tailBudget);
   const dropped = split.older.length;
   if (!dropped) return { messages, dropped: 0 };
   const supplement = missingEvidence(split.older, "", Math.min(512, Math.floor(contextTokens(split.older) / 10)));

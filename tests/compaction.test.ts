@@ -201,6 +201,18 @@ test("loop: a summary failure falls back to dropping turns instead of dying", as
   assert.ok(provider.requests.length >= 2);
 });
 
+test("budgeted fallback keeps the live task and last tool pair when a fixed tail is too large", () => {
+  const history = bigHistory().slice(0, 7);
+  history.push(msg("user", [txt("keep the current request")]));
+  assert.equal(snip(history, 6).dropped, 0);
+  const fallback = snip(history, 6, 100);
+  assert.ok(fallback.dropped > 0);
+  assert.equal(fallback.messages[0], history[0]);
+  assert.deepEqual(fallback.messages.slice(-3), history.slice(-3));
+  assert.equal(repairToolPairs(fallback.messages).stubbedUses, 0);
+  assert.equal(repairToolPairs(fallback.messages).droppedResults, 0);
+});
+
 test("compactNow: /compact really summarises, persists, and resumes compacted", async () => {
   const root = await tempWorkspace();
   const { session } = await makeSession(root, [{ text: "HANDOFF-NOTE" }]);

@@ -39,23 +39,36 @@ export class BackgroundPool {
     };
   }
 
-  private blocked(entry: Entry): string | undefined {
+  /** A running foreground command cannot be queued. Reserve now or leave it alone. */
+  adopt(owner: object, cleanup: Promise<void>): string | undefined {
+    this.pump();
+    const reason = this.blocked({ owner });
+    if (reason) return reason;
+    const release = this.claim(owner);
+    void cleanup.then(release, release);
+  }
+
+  private blocked(entry: Pick<Entry, "owner">): string | undefined {
     if ((this.counts.get(entry.owner) ?? 0) >= this.perSession) return "会话后台任务已达上限 " + this.perSession;
     if (this.active >= this.total) return "进程后台任务已达上限 " + this.total;
     return memoryPressure();
   }
 
-  private launch(entry: Entry): void {
+  private claim(owner: object) {
     // No await between checking capacity, claiming it, and spawning the child.
     this.active++;
-    this.counts.set(entry.owner, (this.counts.get(entry.owner) ?? 0) + 1);
-    const release = () => {
+    this.counts.set(owner, (this.counts.get(owner) ?? 0) + 1);
+    return () => {
       this.active--;
-      const left = this.counts.get(entry.owner)! - 1;
-      if (left) this.counts.set(entry.owner, left);
-      else this.counts.delete(entry.owner);
+      const left = this.counts.get(owner)! - 1;
+      if (left) this.counts.set(owner, left);
+      else this.counts.delete(owner);
       queueMicrotask(() => this.pump());
     };
+  }
+
+  private launch(entry: Entry): void {
+    const release = this.claim(entry.owner);
     const failed = (err: unknown) => {
       release();
       entry.fail(err instanceof Error ? err.message : String(err), false);

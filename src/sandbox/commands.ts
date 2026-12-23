@@ -3,7 +3,7 @@
  * policy; this module owns mechanical execution concerns: the platform shell,
  * timeouts, cancellation, and output clipping.
  */
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { truncateOutput } from "../util/truncate.ts";
@@ -12,6 +12,7 @@ import type { SandboxPolicy } from "./paths.ts";
 import { watchSandboxExit } from "./win.ts";
 import { buildSpawnPlan } from "./policy.ts";
 import { memoryPressure } from "./resources.ts";
+import { boundPipeDrain, capturePipe, type OutputSink } from "../util/capturePipe.ts";
 
 /** Find an executable on PATH (and a couple of well-known install locations). */
 function whichSync(cmd: string, extra: string[] = []): string | null {
@@ -77,6 +78,9 @@ export async function runCommand(
     env?: Record<string, string>;
     signal?: AbortSignal;
     policy: SandboxPolicy;
+    output?: OutputSink;
+    onSpawn?: (child: ChildProcess) => void;
+    onOutput?: (chunk: Buffer) => void;
   },
 ): Promise<CommandResult> {
   opts.signal?.throwIfAborted();
@@ -122,7 +126,9 @@ export async function runCommand(
     };
     opts.signal?.addEventListener("abort", onAbort, { once: true });
 
-    child.stdout?.on("data", (d: Buffer) => {
+    if (opts.output) boundPipeDrain(child, opts.output);
+    const stdoutDone = capturePipe(child.stdout, false, (d: Buffer) => {
+      opts.onOutput?.(d);
       if (outBytes < MAX_STREAM) {
         stdout += d.toString("utf8");
         outBytes += d.length;
@@ -132,8 +138,9 @@ export async function runCommand(
         outDropped += d.length;
         tailOut = (tailOut + d.toString("utf8")).slice(-TAIL_STREAM);
       }
-    });
-    child.stderr?.on("data", (d: Buffer) => {
+    }, opts.output);
+    const stderrDone = capturePipe(child.stderr, true, (d: Buffer) => {
+      opts.onOutput?.(d);
       if (errBytes < MAX_STREAM) {
         stderr += d.toString("utf8");
         errBytes += d.length;
@@ -141,18 +148,18 @@ export async function runCommand(
         errDropped += d.length;
         tailErr = (tailErr + d.toString("utf8")).slice(-TAIL_STREAM);
       }
-    });
+    }, opts.output);
 
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      opts.signal?.removeEventListener("abort", onAbort);
-      reject(err);
-    });
+    // Node emits close after a spawn failure. A failed kill can also emit
+    // error while the process still needs its timeout and abort listener.
+    let failure: Error | undefined;
+    child.on("error", err => { failure = err; });
 
     child.on("close", async (code) => {
       clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);
-      await cleanup;
+      await Promise.all([cleanup, stdoutDone, stderrDone]);
+      if (failure) return reject(failure);
       const withTail = (head: string, dropped: number, tail: string): string =>
         dropped ? head + "\n[... " + dropped + " bytes omitted ...]\n" + tail : head;
       resolve({
@@ -163,6 +170,7 @@ export async function runCommand(
         truncated: outDropped > 0 || errDropped > 0,
       });
     });
+    if (opts.onSpawn) child.once("spawn", () => opts.onSpawn!(child));
   });
 }
 

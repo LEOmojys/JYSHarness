@@ -9,8 +9,8 @@ import { diagnostics } from "../util/excerpts.ts";
  * 重复工具调用和验证命令只提供提示，执行结果始终来自工具本身。
  */
 import { createHash } from "node:crypto";
-import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
+import { realResolve } from "../sandbox/paths.ts";
 import { stableKey } from "../util/async.ts";
 import type { CallBatch, PreparedCall } from "../tools/registry.ts";
 import type { Tool } from "../tools/types.ts";
@@ -22,7 +22,8 @@ export function writeTarget(call: PreparedCall, cwd: string): string | null {
   if (name !== "Edit" && name !== "Write") return null;
   const raw = call.request.input?.file_path;
   if (typeof raw !== "string" || !raw.trim()) return null;
-  return resolve(cwd, raw);
+  const target = realResolve(resolve(cwd, raw));
+  return process.platform === "win32" ? target.toLowerCase() : target;
 }
 
 export interface WriteGroup {
@@ -43,9 +44,11 @@ export function collectWriteGroup(
 ): WriteGroup {
   const first = batches[startIndex]!.calls[0]!;
   const calls = [first];
-  const targets = new Set([writeTarget(first, cwd)]);
+  const target = writeTarget(first, cwd);
+  if (!target) return { calls, endIndex: startIndex };
+  const targets = new Set([target]);
   let endIndex = startIndex;
-  while (targets.size > 0 && endIndex + 1 < batches.length && calls.length < limit) {
+  while (endIndex + 1 < batches.length && calls.length < limit) {
     const next = batches[endIndex + 1]!;
     if (next.concurrencySafe || next.calls.length !== 1) break;
     const call = next.calls[0]!;
@@ -176,54 +179,17 @@ export function visibleTools(tools: Tool[], hasSkills: boolean): Tool[] {
   return hasSkills ? tools : tools.filter((tool) => tool.name !== "Skill");
 }
 
-export interface ObservationState {
-  /** 已观察过的文件：路径 -> 当时的 mtime 与大小，用来发现"读完之后被改过"。 */
-  readFiles: Map<string, { mtimeMs: number; size: number }>;
-}
-
-const OBSERVED_TOOLS = new Set(["Edit", "Write"]);
-
-function observedPath(call: PreparedCall, cwd: string): string | null {
-  if (!OBSERVED_TOOLS.has(call.request.name)) return null;
-  const raw = call.request.input?.file_path;
-  if (typeof raw !== "string" || !raw.trim()) return null;
-  return resolve(cwd, raw);
-}
-
-/**
- * 先读后写：没读过就不许改，读过但文件变了也不行（要求重读）。
- * 与 DSH 的 fs-observation-policy 同款策略——把"用 shell 瞄一眼再改"挤回 Read。
- * 目标文件不存在视为创建，允许通过。
- */
-export async function checkObservation(
-  state: ObservationState,
-  call: PreparedCall,
-  cwd: string,
-): Promise<string | null> {
-  const abs = observedPath(call, cwd);
-  if (!abs) return null;
-  const info = await stat(abs).catch(() => null);
-  if (!info) return null;
-  const seen = state.readFiles.get(abs);
+/** Compare the version actually opened by the tool, before any post-hook can change it. */
+export function checkObservation(readFiles: Map<string, string>, abs: string, version: string | null): string | null {
+  const seen = readFiles.get(abs);
+  if (!seen && version === null) return null;
   if (!seen) {
     return "Blocked: read " + abs + " before editing it. Call Read first, then retry this edit unchanged.";
   }
-  if (seen.mtimeMs !== info.mtimeMs || seen.size !== info.size) {
+  if (seen !== version) {
     return "Blocked: " + abs + " changed since you last read it. Read it again, then retry this edit.";
   }
   return null;
-}
-
-/** 记录/刷新观察：Read 成功后登记，Edit/Write 成功后刷新，避免下一次编辑被自己的改动挡住。 */
-export async function recordObservation(state: ObservationState, call: PreparedCall, cwd: string): Promise<void> {
-  const name = call.request.name;
-  if (name !== "Read" && name !== "Edit" && name !== "Write") return;
-  const raw = call.request.input?.file_path;
-  if (typeof raw !== "string" || !raw.trim()) return;
-  const abs = resolve(cwd, raw);
-  const info = await stat(abs).catch(() => null);
-  if (info) state.readFiles.set(abs, { mtimeMs: info.mtimeMs, size: info.size });
-  else state.readFiles.delete(abs);
 }
 
 export const PRUNE_BUDGET = 20_000;

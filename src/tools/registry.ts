@@ -6,10 +6,12 @@
  * MCP/extension tools are added or removed.
  */
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { PermissionDecision } from "../permissions/engine.ts";
 import type { Tool, ToolResult, ToolContext } from "./types.ts";
 import { guardPath } from "../sandbox/paths.ts";
 import { redactSecrets } from "../util/redact.ts";
+import { resultHint } from "./resultAccess.ts";
 import { DEFAULT_MAX_OUTPUT_CHARS, truncateOutput, validateAgainstSchema } from "./types.ts";
 
 /**
@@ -92,10 +94,13 @@ export interface ToolCallRequest {
   id: string;
   name: string;
   input: Record<string, unknown>;
+  inputError?: string;
 }
 
 /** A resolved call: either executable or a pre-baked error result. */
 export interface PreparedCall {
+  /** The previous attempt explicitly confirmed at the permission gate. */
+  confirmedAttempt?: string;
   /** Re-check after earlier calls and approvals in the same batch. */
   checkApproval?: () => boolean;
   approvedMemoryRevision?: string;
@@ -112,6 +117,7 @@ export interface ToolLookup {
 }
 
 export function prepareCall(registry: ToolLookup, request: ToolCallRequest): PreparedCall {
+  if (request.inputError) return { request, concurrencySafe: false, validationError: request.inputError };
   const tool = registry.get(request.name);
   if (!tool) {
     return {
@@ -128,15 +134,14 @@ export function prepareCall(registry: ToolLookup, request: ToolCallRequest): Pre
       },
     };
   }
-  const schemaError = validateAgainstSchema(tool.inputSchema, request.input);
-  if (schemaError) {
-    return { request, tool, concurrencySafe: true, validationError: schemaError };
+  try {
+    const error = validateAgainstSchema(tool.inputSchema, request.input) ?? tool.validate?.(request.input);
+    if (error) return { request, tool, concurrencySafe: false, validationError: error };
+    return { request, tool, concurrencySafe: tool.isConcurrencySafe(request.input) };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { request, tool, concurrencySafe: false, validationError: "Tool preparation failed: " + redactSecrets(message) };
   }
-  const custom = tool.validate?.(request.input) ?? null;
-  if (custom) {
-    return { request, tool, concurrencySafe: true, validationError: custom };
-  }
-  return { request, tool, concurrencySafe: tool.isConcurrencySafe(request.input) };
 }
 
 export interface CallBatch {
@@ -163,31 +168,30 @@ export function partitionCalls(calls: PreparedCall[]): CallBatch[] {
 
 /**
  * 只给"可能永远不返回"的工具加超时（WebFetch、MCP）。
- * 到点先 abort 让它自己收尾，再兜底 reject —— 尊重 signal 的工具会干净退出，
- * 不尊重的也不会把整个循环挂死。
+ * 到点先固定超时结果，再用 abort 通知工具自行收尾，避免把超时误报成用户取消。
  */
 async function runWithTimeout(tool: Tool, input: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
-  if (!tool.timeoutMs || tool.timeoutMs <= 0) return tool.call(input, ctx);
+  ctx.signal.throwIfAborted();
+  const timeout = tool.timeoutMs && tool.timeoutMs > 0 ? tool.timeoutMs : undefined;
+  // Untimed mutations must finish their own cleanup before the next write can start.
+  if (!timeout && (!tool.isReadOnly || tool.isDestructive)) return tool.call(input, ctx);
   const controller = new AbortController();
-  const onAbort = () => controller.abort();
+  let finish!: (result: ToolResult) => void;
+  const stopped = new Promise<ToolResult>(resolve => { finish = resolve; });
+  const stop = (content: string) => {
+    finish({ content, isError: true, metadata: ctx.operationId ? { outcomeUnknown: true } : undefined });
+    controller.abort();
+  };
+  const onAbort = () => stop("Tool execution aborted by user.");
   ctx.signal.addEventListener("abort", onAbort, { once: true });
-  const timer = setTimeout(() => controller.abort(), tool.timeoutMs);
-  // 竞速里那个"兜底 resolve"的定时器也必须清掉：否则每次调用都会在事件循环里
-  // 留一个最多 timeoutMs 的 timer（WebFetch/MCP 这类高频工具会持续堆积）。
-  let raceTimer: ReturnType<typeof setTimeout> | undefined;
+  const timer = timeout && setTimeout(() => stop("timed out after " + timeout + "ms: " + tool.name), timeout);
   try {
     return await Promise.race([
+      stopped,
       tool.call(input, { ...ctx, signal: controller.signal }),
-      new Promise<ToolResult>((resolve) => {
-        raceTimer = setTimeout(
-          () => resolve({ content: "timed out after " + tool.timeoutMs + "ms: " + tool.name, isError: true }),
-          tool.timeoutMs,
-        );
-      }),
     ]);
   } finally {
-    clearTimeout(timer);
-    if (raceTimer) clearTimeout(raceTimer);
+    if (timer) clearTimeout(timer);
     ctx.signal.removeEventListener("abort", onAbort);
   }
 }
@@ -204,42 +208,70 @@ export async function executeCall(
     };
   }
   const tool = call.tool!;
+  if (ctx.signal.aborted) return {
+    content: "Tool execution aborted by user.", isError: true, metadata: { outcomeUnknown: false },
+  };
   const checkpoints = ctx.checkpoints;
   // 检查点帧跟着这次调用走：并发（比如两个子 Agent 同时写文件）各自一帧，
   // 不会互相清空。修复前这里是实例级单帧，会导致某个文件的改动直接不可 undo。
   const frame = checkpoints?.beginCall();
   // 只读工具允许自动重试：超时 / 抛错都是一次就放弃太脆。
-  const attempts = 1 + (tool.isReadOnly ? Math.max(0, tool.retries ?? 0) : 0);
-  const runTool = () => runWithTimeout(tool, call.request.input, call.approvedMemoryRevision
-    ? { ...ctx, approvedMemoryRevision: call.approvedMemoryRevision, checkApproval: call.checkApproval } : ctx);
+  const retries = tool.isReadOnly && !tool.isDestructive && Number.isSafeInteger(tool.retries)
+    ? Math.min(3, Math.max(0, tool.retries!)) : 0;
+  const checkApproval = call.checkApproval ?? ctx.checkApproval;
+  const runTool = () => runWithTimeout(tool, call.request.input, {
+    ...ctx, results: tool.name === "Bash" || tool.name === "ReadToolResult" ? ctx.results : undefined,
+    checkApproval, approvedMemoryRevision: call.approvedMemoryRevision ?? ctx.approvedMemoryRevision,
+  });
   const runInFrame = frame && checkpoints ? () => checkpoints.track(frame, runTool) : runTool;
+  let committed = false;
   try {
     let attempt = 0;
-    let result: ToolResult = await runInFrame().catch((err: unknown): ToolResult => ({
-      content: "Tool threw an error: " + (err instanceof Error ? err.message : String(err)),
-      isError: true,
-    }));
-    while (result.isError && attempt + 1 < attempts) {
-      attempt++;
-      await new Promise((r) => setTimeout(r, 120 * attempt));
+    let result: ToolResult;
+    for (;;) {
+      if (attempt) await delay(120 * attempt, undefined, { signal: ctx.signal });
+      ctx.signal.throwIfAborted();
+      if (checkApproval?.() === false) {
+        result = { content: "Permission or target changed before execution.", isError: true, metadata: { permissionChanged: true } };
+        break;
+      }
       result = await runInFrame().catch((err: unknown): ToolResult => ({
         content: "Tool threw an error: " + (err instanceof Error ? err.message : String(err)),
         isError: true,
+        metadata: ctx.operationId ? { outcomeUnknown: true } : undefined,
       }));
+      if (typeof result?.content !== "string") result = { content: "Invalid tool result: expected text content.", isError: true, metadata: { outcomeUnknown: true } };
+      if (!result.isError || attempt >= retries || result.metadata?.resourceBlocked) break;
+      attempt++;
     }
     if (attempt > 0 && !result.isError) {
       result = { ...result, metadata: { ...(result.metadata ?? {}), retriedAfterError: attempt } };
     }
+    committed = true;
     const changes = checkpoints?.commitCall(frame) ?? [];
     if (changes.length) {
       // Tag with the call id so the UI can re-attach diffs after a reload.
       const tagged = changes.map((c) => ({ ...c, toolUseId: call.request.id }));
-      result.metadata = { ...(result.metadata ?? {}), changes: tagged };
+      result = { ...result, metadata: { ...(result.metadata ?? {}), changes: tagged } };
     }
     // 单一出口做输出截断：任何工具（含 MCP、插件）都逃不掉。
     const cap = tool.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS;
     // Mask before truncating: a tail could otherwise lose the field name.
-    const clipped = truncateOutput(redactSecrets(result.content), cap);
+    const masked = redactSecrets(result.content);
+    const clipped = truncateOutput(masked, cap);
+    if (ctx.results && (clipped.truncated || masked.length > (ctx.resultBudget ?? 20_000)) &&
+        !["Bash", "JobOutput", "ReadToolResult"].includes(tool.name)) {
+      // Keep archival errors outside the tool's outcome, especially for writes.
+      const output = ctx.results.capture(0);
+      await output.write(masked);
+      const ref = await output.finish();
+      if (ref) {
+        clipped.content = truncateOutput(masked, Math.min(6_000, cap > 0 ? cap : 6_000)).content + resultHint(ref);
+        result = { ...result, metadata: { ...result.metadata, resultRef: ref } };
+      } else {
+        clipped.content += "\n[Long output could not be saved for lookup.]";
+      }
+    }
     if (clipped.truncated) {
       return {
         ...result,
@@ -249,11 +281,11 @@ export async function executeCall(
     }
     return clipped.content === result.content ? result : { ...result, content: clipped.content };
   } catch (err) {
-    checkpoints?.commitCall(frame);
+    if (!committed) checkpoints?.commitCall(frame);
     const message = err instanceof Error ? err.message : String(err);
-    if (message.toLowerCase().includes("abort")) {
-      return { content: "Tool execution aborted by user.", isError: true };
+    if (ctx.signal.aborted || message.toLowerCase().includes("abort")) {
+      return { content: "Tool execution aborted by user.", isError: true, metadata: { outcomeUnknown: true } };
     }
-    return { content: "Tool threw an error: " + redactSecrets(message), isError: true };
+    return { content: "Tool threw an error: " + redactSecrets(message), isError: true, metadata: { outcomeUnknown: true } };
   }
 }

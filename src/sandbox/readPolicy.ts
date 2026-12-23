@@ -50,6 +50,18 @@ function memoryFile(file: string): boolean {
 }
 
 export function protectedRead(requested: string, resolved: string): PermissionDecision | null {
+  for (const file of [requested, resolved]) {
+    if (!/(?:^|[\\/])tool-results(?:[\\/]|$)/i.test(file)) continue;
+    const dir = path.join(configHome(), "tool-results");
+    const inside = (base: string) => {
+      const rel = path.relative(base, file);
+      return !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep);
+    };
+    let protectedCache = inside(dir);
+    try { protectedCache ||= inside(realpathSync.native(dir)); } catch { /* cache may not exist */ }
+    if (protectedCache) return { behavior: "deny", reason: "hardcoded_deny",
+      message: "请通过 ReadToolResult 在所属会话中回查工具结果。" };
+  }
   if (memoryFile(requested) || (requested !== resolved && memoryFile(resolved))) return {
     behavior: "deny", reason: "hardcoded_deny",
     message: "记忆审批记录仅供宿主使用。请通过 Memory 工具管理项目记忆。",

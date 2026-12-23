@@ -87,6 +87,17 @@ test("classifier: wrappers, background operators and find actions cannot launder
     "uniq in.txt out.txt",
     "git remote add origin https://example.com/x.git",
     "node --version-evil",
+    "node build.js --help",
+    "git branch my-feature",
+    "git diff --output=changes.txt",
+    "git status &> summary.txt",
+    "tsc -p .",
+    "eslint --fix src",
+    "prettier --write src",
+    "pip install example",
+    "cargo build",
+    "go run main.go",
+    "dotnet build",
   ]) {
     assert.notEqual(classifyCommand(command).risk, "safe", command + " must not be classified safe");
   }

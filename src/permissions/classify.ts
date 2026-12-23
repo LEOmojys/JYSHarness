@@ -136,7 +136,7 @@ function splitOperators(command: string): string[] {
     // 只吃"N>&M"这种 fd 复制（后面必须紧跟数字）；`>& file`/`&> file` 是文件重定向，
     // 留给下面的 `>` 检查去判，不能在这里吃掉，否则写文件会被当成无害的 fd 操作。
     .replace(/\d*>&\d+/g, " ")
-    .replace(/&>\s*\S+/g, " ")
+    .replace(/&>/g, ">")
     .split(/&&|\|\||;|\||\r?\n|&/)
     .map((s) => s.trim())
     .filter(Boolean);
@@ -289,8 +289,12 @@ export function classifyCommand(command: string, opts: ClassifyOptions = {}): Co
     if (cmd === "git") {
       const safeSub = SAFE_GIT_SUBCOMMANDS.has(sub) || sub === "";
       if (!safeSub) return { risk: "moderate", why: "git " + sub + " 可能修改仓库" };
-      if (sub === "branch" && /(^|\s)(-[dD]|--delete)(\s|$)/.test(segment)) {
-        return { risk: "moderate", why: "git branch 删除分支" };
+      if (/(?:^|\s)--output(?:=|\s|$)/i.test(segment)) {
+        return { risk: "moderate", why: "git 输出到文件" };
+      }
+      if (sub === "branch" && segment.split(/\s+/).slice(2).some(arg =>
+        !/^(?:--(?:list|show-current|all|remotes|verbose)|-[arv]+)$/.test(arg))) {
+        return { risk: "moderate", why: "git branch 可能修改分支" };
       }
       if (sub === "remote") {
         const action = segment.trim().split(/\s+/)[2] ?? "";
@@ -322,11 +326,10 @@ export function classifyCommand(command: string, opts: ClassifyOptions = {}): Co
       const positional = segment.split(/\s+/).slice(1).filter((t) => t && !t.startsWith("-"));
       if (positional.length >= 2) return { risk: "moderate", why: "uniq 的第二个位置参数是输出文件" };
     }
-    if (cmd === "node" || cmd === "python" || cmd === "python3" || cmd === "deno" || cmd === "bun") {
-      // 解释器带脚本/参数就可能做任何事；只放行 --version 这类。
-      // 边界用 (?=\s|$)：`--version-evil` 不是版本开关。
-      if (!/(^|\s)(-v|--version|-h|--help)(?=\s|$)/.test(segment)) {
-        return { risk: "moderate", why: "解释器执行代码，不自动放行" };
+    if (["node", "python", "python3", "deno", "bun", "pip", "cargo", "go", "dotnet", "tsc", "eslint", "prettier"].includes(cmd)) {
+      // An argument to a script (e.g. node build.js --help) is not an interpreter flag.
+      if (!/^\S+\s+(?:-v|-V|--version|-h|--help)$/.test(segment)) {
+        return { risk: "moderate", why: cmd + " 可能执行代码或修改文件" };
       }
     }
     if (segment.includes(">") || segment.includes("<")) {

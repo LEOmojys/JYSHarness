@@ -4,17 +4,24 @@
  * 为什么值得做：长会话里模型会把同一份文件读三遍（先看、改完再看、报错再确认），
  * 每次都是几百到几千 token。缓存把重复的读变成零成本。
  *
- * 为什么安全：键里带 mtime + size，每次调用都重新 stat。文件变了自然失效，
- * 不依赖"写完主动清缓存"这种容易漏的约定。
+ * Read 同时比较文件身份和变更时间，覆盖原子替换后大小和修改时间相同的情况。
  */
 const MAX_ENTRIES = 32;
 const MAX_BYTES = 8 * 1024 * 1024;
+
+export function fileVersion(s: import("node:fs").Stats): string {
+  // On Windows the sandbox temporarily updates inherited ACLs on each shell
+  // invocation. This changes ctime even when no byte in the file changed.
+  const identityTime = process.platform === "win32" ? s.birthtimeMs : s.ctimeMs;
+  return [s.dev, s.ino, identityTime, s.mtimeMs, s.size].join(":");
+}
 
 export interface ReadCacheEntry {
   path: string;
   offset: number;
   limit: number;
   mtimeMs: number;
+  version?: string;
   size: number;
   total?: number;
   column?: number;
@@ -39,12 +46,13 @@ export function lookupRead(
   size: number,
   column = 1,
   maxPage = 0,
+  version?: string,
 ): ReadCacheEntry | null {
   const key = keyOf(p, offset, limit, column, maxPage);
   const hit = cache.get(key);
   if (!hit) return null;
   // 文件被改过（或替换成同尺寸的新文件）就重新读
-  if (hit.mtimeMs !== mtimeMs || hit.size !== size) {
+  if (hit.mtimeMs !== mtimeMs || hit.size !== size || hit.version !== version) {
     cache.delete(key);
     bytes -= hit.content.length;
     return null;

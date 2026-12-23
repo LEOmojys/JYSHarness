@@ -102,10 +102,7 @@ export class CheckpointStore {
   commitCall(frame?: CheckpointFrame): FileChange[] {
     const files = frame ?? frames.getStore() ?? [];
     if (!files.length) return [];
-    this.stack.push({ files, id: "ck_" + ++this.seq });
-    // 长会话里每次写文件都入栈，无界增长会把整段历史留在内存里。
-    // 保留最近 N 帧足够用（更早的撤销价值远低于内存成本）。
-    if (this.stack.length > MAX_CHECKPOINTS) this.stack.splice(0, this.stack.length - MAX_CHECKPOINTS);
+    const changed: Checkpoint[] = [];
     const changes: FileChange[] = [];
     for (const f of files) {
       let after: string | null = null;
@@ -115,11 +112,17 @@ export class CheckpointStore {
         after = null;
       }
       if (after === f.before) continue;
+      changed.push(f);
       changes.push({
         path: f.path,
         created: f.before === null,
         diff: diffLines(redactSecrets(f.before ?? ""), redactSecrets(after ?? "")),
       });
+    }
+    // Failed atomic replacements and no-op writes must not consume an undo step.
+    if (changed.length) {
+      this.stack.push({ files: changed, id: "ck_" + ++this.seq });
+      if (this.stack.length > MAX_CHECKPOINTS) this.stack.splice(0, this.stack.length - MAX_CHECKPOINTS);
     }
     return changes;
   }

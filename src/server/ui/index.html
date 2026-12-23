@@ -97,6 +97,7 @@
       <section class="transcript" id="transcript"></section>
 
       <footer class="composer">
+        <div id="jobNotice" class="job-notice hidden" role="status" aria-live="polite"></div>
         <div class="plugin-slot-composer" id="pluginComposerSlot"></div>
         <div class="attachments hidden" id="attachments"></div>
         <textarea id="input" rows="1" aria-label="任务描述" placeholder="描述任务，或粘贴图片…"></textarea>
@@ -104,6 +105,7 @@
           <button class="ghost" id="attachBtn" title="添加图片">＋ 图片</button>
           <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
           <span class="meter" id="meter"></span>
+          <span id="foregroundActions" class="hidden"></span>
           <button class="primary" id="sendBtn" title="Enter 发送，Shift+Enter 换行">发送 ↑</button>
           <button class="danger hidden" id="stopBtn">停止</button>
         </div>

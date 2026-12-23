@@ -2,6 +2,7 @@ import type { AssistantMessage, ContentBlock, Message, ToolUseBlock } from "../c
 import {
   classifyHttpError,
   parseRetryAfter,
+  parseToolInput,
   ProviderError,
   sseLines,
   type ModelProvider,
@@ -118,7 +119,7 @@ export class AnthropicProvider implements ModelProvider {
     }
 
     const content: ContentBlock[] = [];
-    const toolBuffers = new Map<number, { id: string; name: string; json: string }>();
+    const toolBuffers = new Map<number, { id: string; name: string; json: string; initial: unknown }>();
     let stopReason: AssistantMessage["stopReason"] = "end_turn";
     let finished = false;
     let usage: {
@@ -149,6 +150,7 @@ export class AnthropicProvider implements ModelProvider {
             toolBuffers.set(ev.index, {
               id: ev.content_block.id,
               name: ev.content_block.name,
+              initial: ev.content_block.input,
               json: "",
             });
           } else if (ev.content_block?.type === "text") {
@@ -172,13 +174,9 @@ export class AnthropicProvider implements ModelProvider {
         case "content_block_stop": {
           const buf = toolBuffers.get(ev.index);
           if (buf) {
-            let input: Record<string, unknown> = {};
-            try {
-              input = buf.json ? JSON.parse(buf.json) : {};
-            } catch {
-              input = { __raw: buf.json };
-            }
-            const block: ToolUseBlock = { type: "tool_use", id: buf.id, name: buf.name, input };
+            const block: ToolUseBlock = {
+              type: "tool_use", id: buf.id, name: buf.name, ...parseToolInput(buf.json, buf.initial),
+            };
             content.push(block);
             toolBuffers.delete(ev.index);
           }

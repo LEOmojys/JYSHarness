@@ -26,8 +26,9 @@ export const JobOutputTool: Tool = {
     if (!ctx.jobs) return { content: "Background jobs are not enabled.", isError: true };
     const id = str(input, "job_id");
     const waitMs = Math.min(120_000, Math.max(0, num(input, "wait_ms", 0)));
-    const job = waitMs > 0 ? await ctx.jobs.waitFor(id, waitMs) : ctx.jobs.get(id);
+    const job = waitMs > 0 ? await ctx.jobs.waitFor(id, waitMs, ctx.signal) : ctx.jobs.get(id);
     if (!job) return { content: "No such job: " + id + ". Running: " + ctx.jobs.list().map((j) => j.id).join(", "), isError: true };
+    if (!ctx.depth && job.finishedAt !== undefined) ctx.jobs.acknowledge(job.id);
     return { content: formatJob(job) };
   },
 };
@@ -42,6 +43,7 @@ export const JobKillTool: Tool = {
     if (!ctx.jobs) return { content: "Background jobs are not enabled.", isError: true };
     const id = str(input, "job_id");
     const ok = await ctx.jobs.killAndWait(id);
+    if (ok && !ctx.depth) ctx.jobs.acknowledge(id);
     return { content: ok ? "killed " + id : "job not running: " + id, isError: !ok };
   },
 };
@@ -55,6 +57,7 @@ export const JobListTool: Tool = {
   async call(_input, ctx) {
     if (!ctx.jobs) return { content: "Background jobs are not enabled.", isError: true };
     const jobs = ctx.jobs.list();
+    if (!ctx.depth) for (const job of jobs) ctx.jobs.acknowledge(job.id);
     if (!jobs.length) return { content: "no background jobs" };
     return {
       content: jobs.map((j) => j.id + "\t" + j.status + (j.waitReason ? " (" + j.waitReason + ")" : "") +

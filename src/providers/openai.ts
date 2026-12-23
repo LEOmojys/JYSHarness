@@ -11,6 +11,7 @@ import type {
 import {
   classifyHttpError,
   parseRetryAfter,
+  parseToolInput,
   sseLines,
   type ModelProvider,
   type ModelRequest,
@@ -171,17 +172,11 @@ export class OpenAIProvider implements ModelProvider {
     const text = textParts.join("");
     if (text.trim().length) content.push({ type: "text", text });
     for (const [idx, call] of [...calls.entries()].sort((a, b) => a[0] - b[0])) {
-      let input: Record<string, unknown> = {};
-      try {
-        input = call.args ? JSON.parse(call.args) : {};
-      } catch {
-        input = { __raw: call.args };
-      }
       const block: ToolUseBlock = {
         type: "tool_use",
         id: call.id || `call_${idx}`,
         name: call.name,
-        input,
+        ...parseToolInput(call.args),
       };
       content.push(block);
     }

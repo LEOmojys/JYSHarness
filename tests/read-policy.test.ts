@@ -12,6 +12,7 @@ import { emptyRuleSet, parseRule } from "../src/permissions/rules.ts";
 import { guardPath } from "../src/sandbox/paths.ts";
 import { redactSecrets } from "../src/util/redact.ts";
 import { Logger } from "../src/util/log.ts";
+import { BashTool } from "../src/tools/shell.ts";
 import { startServer } from "../src/server/app.ts";
 import { execFileSync } from "node:child_process";
 
@@ -37,7 +38,7 @@ async function drain(session: Session) {
   await session.init();
   const results = [];
   for await (const event of session.send("inspect", new AbortController().signal)) {
-    if (event.type === "tool_end") results.push(event.result);
+    if (event.type === "tool_end") results.push({ ...event.result, name: event.name });
   }
   await session.flushPersist();
   return results;
@@ -110,6 +111,38 @@ test("redaction preserves useful fields, source references, line offsets and rep
   }
 });
 
+test("model-facing Bash description omits the local executable path", () => {
+  assert.doesNotMatch(BashTool.description, /[a-z]:[\\/]|\/(?:home|Users|usr|bin)\//i);
+  assert.match(BashTool.description, /PowerShell/);
+});
+
+test("Read, Grep and saved history mask synthetic secrets in concatenated source literals", async t => {
+  const root = await workspace(t);
+  const lines = [
+    'console.log("API_KEY="+"' + fake + '");',
+    "log('db_password: ' + 'synthetic-' + \"value-QA-721\");",
+    'log("PORT=" + "4317");',
+  ];
+  const body = lines.join("\n");
+  const safe = redactSecrets(body);
+  assert.equal(redactSecrets(safe), safe);
+  assert.doesNotMatch(safe, /synthetic-|value-QA-721/);
+  assert.match(safe, /API_KEY=\[REDACTED\]/);
+  assert.ok(safe.includes(lines[2]));
+  await writeFile(path.join(root, "log.mjs"), body);
+  const provider = new MockProvider([{toolCalls: [read("log.mjs"), {
+    name: "Grep", input: {path:"log.mjs", pattern:"API_KEY|db_password"},
+  }]}, done]);
+  const session = new Session({workspaceRoot:root, settings:{permissionMode:"plan"},
+    rules:emptyRuleSet(), provider, model:"mock", logger, approve:async()=>"deny"});
+  const results = await drain(session);
+  assert.equal(results.length, 2);
+  for (const result of results) assert.match(result.content, /API_KEY=\[REDACTED\]/);
+  const disk = await readFile(path.join(root, ".harness/sessions", session.sessionId + ".jsonl"), "utf8");
+  assert.doesNotMatch(JSON.stringify([provider.requests,results,disk]), /synthetic-|value-QA-721/);
+  assert.equal(await readFile(path.join(root, "log.mjs"), "utf8"), body);
+});
+
 test("paged reads and recursive Grep mask entire multi-line values before selecting lines", async t => {
   const root = await workspace(t);
   await writeFile(path.join(root, "notes.txt"), [
@@ -123,8 +156,11 @@ test("paged reads and recursive Grep mask entire multi-line values before select
     rules: emptyRuleSet(), provider, model: "mock", logger, approve: async () => "deny" });
   const results = await drain(session);
   assert.equal(results.length, 2);
-  assert.match(results[0]!.content, /lines=2-5/);
-  assert.match(results[1]!.content, /7\tMARKER=visible/);
+  assert.match(results.find(r => r.name === "Read")!.content, /lines=2-5/);
+  assert.match(results.find(r => r.name === "Grep")!.content, /7\tMARKER=visible/);
+  const ordered = provider.requests[1]!.messages.flatMap(m => m.content).filter(b => b.type === "tool_result");
+  assert.deepEqual(ordered.map(b => b.content), ["Read", "Grep"].map(name => results.find(r => r.name === name)!.content));
+  assert.ok(!JSON.stringify(results).includes(fake));
   assert.ok(!JSON.stringify(provider.requests).includes(fake));
 });
 

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { writeFileSync } from "node:fs";
+import { testWorkspace } from "../scripts/testWorkspace.ts";
 import path from "node:path";
 import { McpClient } from "../src/mcp/client.ts";
 import { McpHost, mcpToolsFor, toolNameFor } from "../src/mcp/tools.ts";
@@ -15,6 +15,7 @@ const SERVER = [
   'let chain = Promise.resolve();',
   'const send = (o) => { chain = chain.then(() => new Promise((res) => { process.stdout.write(JSON.stringify(o) + "\\n"); res(); })); };',
   'let page = 0;',
+  'let cancelled = 0, waiting = -1;',
   'rl.on("line", (line) => {',
   '  let msg; try { msg = JSON.parse(line); } catch { return; }',
   '  if (msg.method === "initialize") send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "tricky" } } });',
@@ -22,9 +23,12 @@ const SERVER = [
   '    page++;',
   '    if (page === 1) send({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo" }, { name: "slow" }, { name: "die" }, { name: "env" }], nextCursor: "p2" } });',
   '    else send({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "page2" }] } });',
-  '  } else if (msg.method === "tools/call") {',
+  '  } else if (msg.method === "notifications/cancelled" && msg.params.requestId === waiting) cancelled++;',
+  '  else if (msg.method === "tools/call") {',
   '    const n = msg.params.name;',
-  '    if (n === "echo") {',
+  '    if (n === "wait") waiting = msg.id;',
+  '    else if (n === "cancelled") send({jsonrpc:"2.0",id:msg.id,result:{content:[{type:"text",text:String(cancelled)}]}});',
+  '    else if (n === "echo") {',
   '      const text = "ECHO:" + String(msg.params.arguments.text ?? "");',
   '      const payload = JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text }] } }) + "\\n";',
   '      const buf = Buffer.from(payload, "utf8");',
@@ -43,7 +47,7 @@ const SERVER = [
 ].join("\n");
 
 function fixture(): string {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "jys-mcp-"));
+  const dir = testWorkspace("mcp");
   const file = path.join(dir, "server.cjs");
   writeFileSync(file, SERVER, "utf8");
   return file;
@@ -107,12 +111,38 @@ test("mcp: a crashed server is restarted transparently on the next call", async 
     assert.equal(host.current.alive, false, "the child is gone");
     const out = await host.callTool("echo", { text: "after restart" });
     assert.equal(out.content, "ECHO:after restart", "the host reconnected and the call succeeded");
-    // restarts 至少 1：die 的"重启后重试"会把新进程再打死一次，所以可能是 2。
-    // 断言的是"能自愈"，不是精确的重启次数（那属于实现细节）。
-    assert.ok(host.restarts >= 1, "a restart must have happened: " + host.restarts);
+    assert.equal(host.restarts, 1, "reconnect only before the next request");
     assert.equal(host.current.alive, true, "the host ends up with a live child");
   } finally {
     host.close();
+  }
+});
+
+test("mcp: never replay a possibly completed write, share one reconnect among readers", async () => {
+  const host = new McpHost("tricky", await connect(), () => connect(), logger);
+  try {
+    const write = mcpToolsFor(host).find(t=>t.name.endsWith("__die"))!;
+    const result = await write.call({}, {signal:new AbortController().signal} as import("../src/tools/types.ts").ToolContext);
+    assert.ok(result.isError);
+    assert.equal(host.restarts, 0, "the write may have succeeded before the disconnect");
+    const values = await Promise.all(["A","B","C"].map(text=>host.callTool("echo",{text})));
+    assert.deepEqual(values.map(v=>v.content), ["ECHO:A","ECHO:B","ECHO:C"]);
+    assert.equal(host.restarts,1);
+  } finally {
+    host.close();
+  }
+});
+
+test("mcp: abort cancels just the pending request and leaves the server usable", async () => {
+  const client = await connect();
+  try {
+    const controller = new AbortController();
+    const waiting = client.callTool("wait", {}, 500, controller.signal);
+    controller.abort();
+    await assert.rejects(waiting, /abort/i);
+    assert.equal((await client.callTool("cancelled", {})).content, "1");
+  } finally {
+    client.close();
   }
 });
 

@@ -162,6 +162,17 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
     session.applyPlugins(await pluginsFor(session.workspaceRoot));
     const hosted: Hosted = { session, running: false, queued: false, abort: null, pending: new Map(), changes: [] };
     sessions.set(session.sessionId, hosted);
+    session.jobs.onForegroundChange = () => {
+      if (!closing && sessions.get(session.sessionId) === hosted) {
+        broadcast({ type: "foreground", sessionId: session.sessionId, foreground: session.jobs.foregroundList() });
+      }
+    };
+    session.jobs.onFinish = job => {
+      if (!closing && sessions.get(session.sessionId) === hosted) {
+        broadcast({ type: "job_finished", sessionId: session.sessionId, id: job.id,
+          status: job.status, exitCode: job.exitCode });
+      }
+    };
     // Job transitions also happen between model turns. Coalesce bursts on shutdown.
     let scheduled = false;
     session.jobs.onChange = () => {
@@ -285,6 +296,7 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       todos: s.todos.items,
       changes: h.changes.slice(-40),
       jobs: jobsFor(s),
+      foreground: s.jobs.foregroundList(),
       skills: s.skills.map((k) => ({ name: k.name, description: k.description, source: k.source })),
       checkpoints: s.checkpoints.depth(),
       ruleArrays: readRuleArrays(s.workspaceRoot),
@@ -440,7 +452,9 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
           }
           if (h.changes.length > 80) h.changes = h.changes.slice(-80);
           if ((meta.changes ?? []).length) broadcast({ type: "changes", sessionId, changes: h.changes.slice(-40) });
-          broadcast({ type: "jobs", sessionId, jobs: jobsFor(h.session) });
+          if (ev.name === "JobOutput" || ev.name === "JobList") {
+            broadcast({ type: "jobs", sessionId, jobs: jobsFor(h.session) });
+          }
         }
       }
     } catch (err) {
@@ -1227,6 +1241,12 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         const body = (await readJson(req)) as { action?: string; id?: string; session?: string };
         const h = body.session ? sessions.get(body.session) : current();
         if (!h) return json(res, 404, { error: "会话不存在" });
+        if (body.action === "background") {
+          if (!body.session || typeof body.id !== "string") return json(res, 400, { error: "请指定会话和正在运行的命令。" });
+          if (closing || h.abort?.signal.aborted || !h.running) return json(res, 409, { error: "该任务已停止。" });
+          const result = h.session.jobs.transfer(body.id);
+          return json(res, result.jobId ? 200 : 409, { ok: !!result.jobId, ...result });
+        }
         if (body.action === "kill" && body.id) {
           const ok = await h.session.jobs.killAndWait(body.id);
           return json(res, 200, { ok });

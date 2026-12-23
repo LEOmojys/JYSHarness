@@ -58,14 +58,15 @@ function presentNextPermission() {
   const from = ev.origin === "subagent" ? "（子 Agent 发起）" : "";
   // 重连时审批快照可能先于页面状态到达，始终标出发起会话。
   const session = ev.sessionId ? " · 会话 " + String(ev.sessionId).slice(-6) : "";
-  $("permTitle").textContent = "允许执行 " + ev.toolName + "？" + from + session;
-  $("permReason").textContent = permissionReasonText(ev.decision) + "（" + ev.decision.reason + "）";
+  const retry = ev.decision.reason === "uncertain_retry";
+  $("permTitle").textContent = (retry ? "确认重试 " : "允许执行 ") + ev.toolName + "？" + from + session;
+  $("permReason").textContent = retry ? ev.decision.message : permissionReasonText(ev.decision) + "（" + ev.decision.reason + "）";
   $("taskBtn").hidden = $("alwaysBtn").hidden = !ev.decision.canRemember;
   $("permInput").textContent = ev.toolName === "Memory" && ev.decision.memoryRevision
     ? ev.input.action + "\n" + ev.decision.message : JSON.stringify(ev.input, null, 2);
   $("permTip").textContent = permissionTipText();
   $("permModal").classList.remove("hidden");
-  $(ev.toolName === "Memory" ? "denyBtn" : "allowBtn").focus();
+  $(retry || ev.toolName === "Memory" ? "denyBtn" : "allowBtn").focus();
 }
 
 function hidePermission(id) {
