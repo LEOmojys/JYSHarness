@@ -20,6 +20,7 @@
     "desktop": "node src/cli/main.ts desktop",
     "install-desktop": "pwsh -File scripts/install-desktop.ps1",
     "package": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1",
+    "installer": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/installer.ps1",
     "install-shortcut": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-desktop.ps1",
     "typecheck": "tsc -p tsconfig.json",
     "check": "node src/cli/main.ts check --entropy --types",

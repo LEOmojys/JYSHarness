@@ -15,7 +15,8 @@
 param(
   [string]$OutDir = (Join-Path (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)) "dist"),
   [switch]$NoRuntime,
-  [switch]$NoZip
+  [switch]$NoZip,
+  [switch]$InstallerPayload
 )
 
 $ErrorActionPreference = "Stop"
@@ -24,14 +25,26 @@ $version = (Get-Content (Join-Path $root "package.json") -Raw | ConvertFrom-Json
 $app = Join-Path $OutDir "JYSHarness"
 
 Write-Host "JYSHarness $version -> $app"
-if (Test-Path $app) { Remove-Item -Recurse -Force $app }
+if (Test-Path -LiteralPath $app) {
+  if ($InstallerPayload) { throw "Installer staging directory already exists: $app" }
+  Remove-Item -Recurse -Force -LiteralPath $app
+}
 New-Item -ItemType Directory -Force -Path $app | Out-Null
 
 # Application files. The optional TypeScript parser is copied separately below.
-foreach ($name in @("src", "docs", "examples", "scripts\templates", "scripts\sandbox", "jys.cmd", "jys.ps1", "package.json", "README.md", "QUICKSTART.md", "ARCHITECTURE.md", "DESKTOP.md", "PLUGINS.md")) {
+$files = @("src", "docs", "examples", "scripts\templates", "scripts\sandbox", "jys.cmd", "jys.ps1", "package.json", "README.md", "QUICKSTART.md", "ARCHITECTURE.md", "DESKTOP.md", "PLUGINS.md")
+if ($InstallerPayload) {
+  $files = @("package.json", "scripts\templates\plugin", "scripts\sandbox\jys-sandbox.cs")
+  $files += Get-ChildItem -LiteralPath (Join-Path $root "src") -Recurse -File |
+    Where-Object { $_.Extension -in @(".ts", ".js", ".css", ".html") } |
+    ForEach-Object { $_.FullName.Substring($root.Length + 1) }
+}
+foreach ($name in $files) {
   $from = Join-Path $root $name
-  if (-not (Test-Path $from)) { continue }
-  Copy-Item -Recurse -Force $from (Join-Path $app $name)
+  if (-not $InstallerPayload -and -not (Test-Path $from)) { continue }
+  $to = Join-Path $app $name
+  New-Item -ItemType Directory -Force -Path (Split-Path $to) | Out-Null
+  Copy-Item -Recurse -Force -LiteralPath $from -Destination $to
 }
 
 # Only the parser bundle and notices are needed. No package manager is required at runtime.
@@ -55,14 +68,18 @@ foreach ($name in @("quickjs-emscripten", "quickjs-emscripten-core", "@jitl\quic
     $target = Join-Path $app "node_modules\$name"
     New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
     Copy-Item -Recurse -Force $from $target
+  } elseif ($InstallerPayload) {
+    throw "Missing $name. Run npm ci before building."
   }
 }
 
 # launcher templates are real files on purpose: generating them by string
 # concatenation silently eats backslashes (runtime\node.exe -> newline + ode.exe)
 $templates = Join-Path $root "scripts\templates"
-foreach ($t in @("jysharness.cmd", "jysharness.vbs", "install-shortcut.ps1")) {
-  Copy-Item -Force (Join-Path $templates $t) (Join-Path $app $t)
+if (-not $InstallerPayload) {
+  foreach ($t in @("jysharness.cmd", "jysharness.vbs", "install-shortcut.ps1")) {
+    Copy-Item -Force (Join-Path $templates $t) (Join-Path $app $t)
+  }
 }
 
 # bundled runtime: the portable build must not depend on the target machine
@@ -76,8 +93,8 @@ if (-not $NoRuntime) {
 $runtimeLabel = if ($NoRuntime) { "system node" } else { "bundled node.exe" }
 Set-Content -Path (Join-Path $app "VERSION.txt") -Encoding ASCII -Value @(
   "JYSHarness $version",
-  "built " + (Get-Date -Format "yyyy-MM-dd HH:mm:ss"),
-  "runtime: " + $runtimeLabel
+  ("built " + (Get-Date -Format "yyyy-MM-dd HH:mm:ss")),
+  "runtime: $runtimeLabel"
 )
 
 if (-not $NoZip) {
@@ -89,4 +106,6 @@ if (-not $NoZip) {
 
 $total = (Get-ChildItem -Recurse -File $app | Measure-Object -Property Length -Sum).Sum
 Write-Host ("package: " + $app + " (" + [math]::Round($total / 1MB, 1) + " MB)")
-Write-Host "run:     jysharness.cmd    (or run install-shortcut.ps1 for a desktop icon)"
+if (-not $InstallerPayload) {
+  Write-Host "run:     jysharness.cmd    (or run install-shortcut.ps1 for a desktop icon)"
+}

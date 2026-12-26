@@ -21,6 +21,9 @@ export async function runServe(argv: string[], desktop: boolean): Promise<void> 
 
   const logger = new Logger(args.debug ? "debug" : "warn");
 
+  const embedded = !desktop && process.env.JYS_DESKTOP_LAUNCHER === "webview2";
+  if (embedded) delete process.env.JYS_DESKTOP_LAUNCHER;
+
   let runtime;
   try {
     runtime = await createRuntime({
@@ -151,11 +154,19 @@ export async function runServe(argv: string[], desktop: boolean): Promise<void> 
       if (closing) return;
       closing = true;
       await server.close();
+      if (embedded) for (const host of liveMcp.hosts) host.close();
       process.exitCode = code;
       resolve();
     };
     process.once("SIGINT", () => void shutdown(0));
     process.once("SIGTERM", () => void shutdown(0));
+    if (embedded) {
+      // The native window owns the write end. EOF also covers a launcher crash.
+      process.stdin.once("end", () => void shutdown());
+      process.stdin.once("error", () => void shutdown());
+      process.stdin.resume();
+      console.log("JYS_READY " + server.url);
+    }
     // A dedicated app window owns the lifetime of this process.
     child?.once("exit", () => void shutdown(0));
   });

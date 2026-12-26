@@ -72,12 +72,32 @@ queryLoop                server                      browser
 
 | 方式 | 产物 | 依赖 |
 | --- | --- | --- |
+| `npm run installer` | Windows x64 中文安装向导 `dist/JYSHarness-<version>-win-x64-Setup.exe` | 自带 Node.js，独立窗口使用 WebView2 |
 | `npm run package` | `dist/JYSHarness/` + zip（自带 node.exe） | 无 |
 | `scripts/install-desktop.ps1` | 桌面/开始菜单图标 | 需 node 在 PATH |
 | Tauri（`desktop/tauri`） | 签名安装包 | Rust + WebView2 |
 
 便携包里的 `jysharness.vbs` 是给快捷方式用的：`WshShell.Run` 无法直接执行 `.cmd`，
 必须经过 `cmd.exe /c`，否则启动会静默失败——这个坑踩过。
+
+### 生成 Windows 安装包
+
+在 Windows 10/11 x64 上安装 Node.js x64 22.18 以上版本，在项目根目录运行
+
+```powershell
+npm ci
+npm run installer
+```
+
+已有完整依赖时只需执行第二行。初次构建使用系统自带的 Windows PowerShell、curl.exe 和 .NET Framework 编译器，并下载 NSIS 3.13、WebView2 SDK 及当前 Node.js 的许可文件。下载缓存在 `dist/installer-tools/`，脚本会核对 NSIS 和 SDK 的 SHA-256。版本号取自 `package.json` 中的三段数字版本。
+
+分发时只需发送生成的 `Setup.exe`。安装包未签名，Windows 可能提示未知发布者。安装包内包含可读的 TypeScript 源码。请勿把密钥写入源码或插件模板。
+
+- 安装程序只为当前用户安装到 `%LOCALAPPDATA%\Programs\JYSHarness`，创建开始菜单入口，可选桌面快捷方式。
+- 应用使用 WinForms 和 WebView2 独立窗口，要求 .NET Framework 4.6.2 以上及 [WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/)。安装向导会检查运行时。关闭窗口后，内置 Node.js 服务会释放本地端口。
+- 离线验收可运行 `& "$env:LOCALAPPDATA\Programs\JYSHarness\JYSHarness.exe" --demo`。演示使用独立的配置和工作区，保存在 `%LOCALAPPDATA%\JYSHarness\Demo`，第一条消息由 mock 模型回复。
+- 默认工作区为 `%USERPROFILE%\jysharness-workspace`，配置和凭据默认保存在 `%USERPROFILE%\.jysharness`。首次使用可在右上角的设置中配置模型和 API Key。
+- 更新前关闭窗口，再运行新版安装包。可从 Windows 设置的应用列表卸载。卸载保留工作区、会话和个人配置（含 API Key）。
 
 ## 三种打包方式
 

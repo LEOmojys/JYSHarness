@@ -1,11 +1,12 @@
 # JYSHarness
 
+[![下载 Windows x64 安装包](https://img.shields.io/badge/Windows_x64-下载安装包-1769aa?style=for-the-badge)](https://github.com/LEOmojys/JYSHarness/releases/latest)
+
 一个从零实现的 AI Agent Harness —— 参考 [《Harness Engineering: 基于 Claude Code 的完全指南》](https://wanlanglin.github.io/-awesome-cc-harness/zh/)，用 TypeScript 实现 Claude Code / DeepSeek Harness 的核心设计，并做成可用的桌面产品。
 
-**零运行时依赖**：只用 Node 内置模块，Node 24 直接运行 .ts，不需要 npm install。
+**Windows 10 / 11 x64** 用户可在[最新版本](https://github.com/LEOmojys/JYSHarness/releases/latest)的 **Assets** 下下载 `-Setup.exe` 安装包。安装版自带 Node.js，使用 WebView2 独立窗口。首次打开后，可在右上角的设置中配置模型服务商和 API Key。
 
-> 开发期有 **两个** devDependency（`typescript` + `@types/node`）用于类型检查 —— 发布包里不含 `node_modules`，
-> 用户侧仍然是"双击即用、无需安装"。开发者只需 `npm install && npm run typecheck`。
+**从源码运行**可使用 Node.js 24 直接执行 TypeScript 入口。开发和构建请先运行 `npm ci`，再运行 `npm run typecheck`。详见[桌面版构建说明](DESKTOP.md#生成-windows-安装包)。
 
 ```
 模型（LLM）是那匹马，harness 是围栏、缰绳和跑道。
