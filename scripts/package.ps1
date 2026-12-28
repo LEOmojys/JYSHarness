@@ -32,19 +32,33 @@ if (Test-Path -LiteralPath $app) {
 New-Item -ItemType Directory -Force -Path $app | Out-Null
 
 # Application files. The optional TypeScript parser is copied separately below.
-$files = @("src", "docs", "examples", "scripts\templates", "scripts\sandbox", "jys.cmd", "jys.ps1", "package.json", "README.md", "QUICKSTART.md", "ARCHITECTURE.md", "DESKTOP.md", "PLUGINS.md")
-if ($InstallerPayload) {
-  $files = @("package.json", "scripts\templates\plugin", "scripts\sandbox\jys-sandbox.cs")
+$files = @("package.json", "scripts\sandbox\jys-sandbox.cs",
+  "scripts\templates\plugin\README.md.tpl", "scripts\templates\plugin\index.ts.tpl",
+  "scripts\templates\plugin\plugin.json.tpl", "scripts\templates\plugin\skills\example\SKILL.md.tpl")
+if (Test-Path -LiteralPath (Join-Path $root "src")) {
   $files += Get-ChildItem -LiteralPath (Join-Path $root "src") -Recurse -File |
     Where-Object { $_.Extension -in @(".ts", ".js", ".css", ".html") } |
-    ForEach-Object { $_.FullName.Substring($root.Length + 1) }
+    ForEach-Object { $_.FullName.Substring($root.Length + 1) } |
+    Where-Object { $_ -notmatch '[\\/]\.(harness|jysharness|git)[\\/]' }
+} elseif ($InstallerPayload) {
+  throw "Missing application source"
+}
+if (-not $InstallerPayload) {
+  # Never recurse through local documentation, browser profiles or demo sessions.
+  $files += @("jys.cmd", "jys.ps1", "README.md", "QUICKSTART.md", "ARCHITECTURE.md", "DESKTOP.md", "PLUGINS.md",
+    "examples\demo-workspace\README.md", "examples\hooks\guard-secrets.mjs", "examples\mock-scenario.json",
+    "examples\settings.example.json", "examples\worktree-behavior.json",
+    "examples\plugins\ci-health\index.ts", "examples\plugins\ci-health\plugin.json", "examples\plugins\ci-health\stress.py",
+    "examples\plugins\npm-scripts\index.ts", "examples\plugins\npm-scripts\plugin.json")
+  $files += @("desktop", "permission", "rules", "workspace", "delete", "settings", "worktrees", "plugins", "real-model", "thinking") |
+    ForEach-Object { "docs\$_" + ".png" }
 }
 foreach ($name in $files) {
   $from = Join-Path $root $name
-  if (-not $InstallerPayload -and -not (Test-Path $from)) { continue }
+  if (-not $InstallerPayload -and -not (Test-Path -LiteralPath $from -PathType Leaf)) { continue }
   $to = Join-Path $app $name
   New-Item -ItemType Directory -Force -Path (Split-Path $to) | Out-Null
-  Copy-Item -Recurse -Force -LiteralPath $from -Destination $to
+  Copy-Item -Force -LiteralPath $from -Destination $to
 }
 
 # Only the parser bundle and notices are needed. No package manager is required at runtime.

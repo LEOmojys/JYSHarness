@@ -232,6 +232,11 @@ test("install: --disabled writes enabled:false and list reports it", () => {
   assert.equal(list.length, 1);
   assert.equal(list[0].enabled, false);
   assert.equal(pluginPanelDirs(root).length, 0, "停用插件不贡献面板");
+  assert.ok(installPlugin(root, pluginSrc("off", { version: "2.0.0", enabled: true }), { force: true }).ok);
+  const [upgraded] = listInstalled(root);
+  assert.equal(upgraded.version, "2.0.0");
+  assert.equal(upgraded.enabled, false);
+  assert.equal(pluginPanelDirs(root).length, 0);
 });
 
 test("install: finds a plugin inside a repo-style layout", () => {

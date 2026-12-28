@@ -177,7 +177,14 @@ export function installPlugin(workspaceRoot: string, source: string, opts: Insta
       const stagedManifest = readManifest(mp);
       resolveEntry(staged, stagedManifest);
       writeFileSync(path.join(staged, "plugin.lock.json"), JSON.stringify(lock, null, 2) + NL, "utf8");
-      if (opts.disabled) {
+      // Replacing a plugin must not silently undo the user's disable action.
+      const oldManifest = path.join(dest, "plugin.json");
+      let disabled = opts.disabled;
+      if (opts.force && existsSync(oldManifest)) {
+        try { disabled ||= readManifest(oldManifest).enabled === false; }
+        catch { disabled = true; } // Repair a broken installation without activating it.
+      }
+      if (disabled) {
         writeFileSync(mp, JSON.stringify({ ...stagedManifest, enabled: false }, null, 2) + NL, "utf8");
       }
       if (existsSync(dest)) {
