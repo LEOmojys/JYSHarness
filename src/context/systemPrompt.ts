@@ -105,6 +105,8 @@ function gitContext(root: string): string | null {
 }
 
 export interface SystemPromptOptions {
+  /** Scoped delegates must not receive project files or memory outside their grant. */
+  isolated?: boolean;
   onMemoryWarning?: (message: string) => void;
   workspaceRoot: string;
   cwd: string;
@@ -119,7 +121,7 @@ export interface SystemPromptOptions {
 }
 
 export function buildSystemPrompt(opts: SystemPromptOptions): string {
-  const docs = loadProjectDocs(opts.workspaceRoot, opts.cwd);
+  const docs = opts.isolated ? [] : loadProjectDocs(opts.workspaceRoot, opts.cwd);
   // 只保留"整个会话都不变"的内容：日期与 git 状态由 runtimeSection() 每轮注入到消息里。
   // 系统提示越稳定，prompt 缓存的前缀越不容易被打破。
 
@@ -195,7 +197,7 @@ export function buildSystemPrompt(opts: SystemPromptOptions): string {
     );
   }
 
-  const memory = memorySection(opts.workspaceRoot, opts.onMemoryWarning);
+  const memory = opts.isolated ? "" : memorySection(opts.workspaceRoot, opts.onMemoryWarning);
   if (memory) parts.push(memory);
 
   return redactSecrets(parts.join("\n\n"));

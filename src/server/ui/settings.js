@@ -186,6 +186,16 @@ function renderSettings(cfg) {
   subWrap.appendChild(subCb);
   subWrap.appendChild(el("span", "small muted", "允许模型派生子 Agent"));
   behavior.appendChild(field("子 Agent", subWrap));
+  const count = input("cfgMaxDelegations", cfg.behavior.maxDelegations ?? 8, "number");
+  const budget = input("cfgTaskTokens", cfg.behavior.taskTokenBudget || "", "number", "自动");
+  for (const control of [count, budget]) {
+    control.min = "0";
+    control.step = "1";
+    control.addEventListener("input", () => { control.dataset.edited = "1"; });
+  }
+  behavior.appendChild(field("每次委派上限", count));
+  behavior.appendChild(field("任务 Token 预算", budget));
+  behavior.appendChild(el("p", "muted small", "每条用户消息重新计数，委派次数填 0 可禁止新委派。预算累计主、子 Agent 输入和输出，含缓存。留空或填 0 时自动为主任务保留额度，累计达到 50 万 Token 后只允许主任务继续。"));
   body.appendChild(behavior);
 
   // ---- MCP ----
@@ -282,6 +292,8 @@ function collectSettings() {
     autoApproveEdits: $("cfgEdits").value === "auto",
     sandboxMode: $("cfgSandbox").value,
     maxTurns: Number($("cfgMaxTurns").value),
+    ...($("cfgMaxDelegations").dataset.edited ? { maxDelegations: Number($("cfgMaxDelegations").value) } : {}),
+    ...($("cfgTaskTokens").dataset.edited ? { taskTokenBudget: Number($("cfgTaskTokens").value) } : {}),
     maxTokens: Number($("cfgMaxTokens").value),
     temperature: Number($("cfgTemp").value),
     reasoningEffort: $("cfgEffort") ? $("cfgEffort").value : "",

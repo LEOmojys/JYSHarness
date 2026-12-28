@@ -7,10 +7,10 @@
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
 import { redactSecrets } from "../util/redact.ts";
-import { lstat, appendFile, mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
+import { lstat, open, mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import type { Message } from "../core/types.ts";
+import { addUsage, type AssistantMessage, type Message, type Usage } from "../core/types.ts";
 import { ResultArchive } from "./toolResults.ts";
 
 export interface SessionMeta {
@@ -24,9 +24,18 @@ export interface SessionMeta {
   sandboxMode: string;
 }
 
+export interface HandoffRecord {
+  call: string;
+  task: string;
+  files: { path: string; version: string }[];
+  failedTests?: number;
+}
+
 type Line =
   | ({ type: "meta" } & SessionMeta)
+  | { type: "handoff"; record: HandoffRecord }
   | { type: "message"; message: Message }
+  | { type: "usage"; usage: Usage }
   | { type: "note"; text: string; at: string }
   /** 压缩检查点：之后的历史以 messages 为准，之前的行只作为审计留档。 */
   | { type: "compact"; messages: Message[]; before: number; at: string };
@@ -82,16 +91,36 @@ export class SessionStore {
     return true;
   }
 
-  async append(sessionId: string, message: Message): Promise<void> {
+  private async appendLine(sessionId: string, line: Line) {
     await this.ensureDir();
-    const line: Line = { type: "message", message };
-    await appendFile(this.file(sessionId), JSON.stringify(line) + "\n", "utf8");
+    const file = await open(this.file(sessionId), "a+");
+    try {
+      // Isolate an unfinished record without truncating a valid last line.
+      const { size } = await file.stat();
+      const tail = Buffer.alloc(1);
+      if (size) await file.read(tail, 0, 1, size - 1);
+      const separator = size && tail[0] !== 10 ? "\n" : "";
+      await file.appendFile(separator + JSON.stringify(line) + "\n", "utf8");
+    } finally {
+      await file.close();
+    }
+  }
+
+  async append(sessionId: string, message: Message): Promise<void> {
+    return this.appendLine(sessionId, { type: "message", message });
+  }
+
+  /** Only for calls without a persisted assistant message (children, summaries, rejected responses). */
+  async appendUsage(sessionId: string, usage: Usage) {
+    return this.appendLine(sessionId, { type: "usage", usage });
   }
 
   async note(sessionId: string, text: string): Promise<void> {
-    await this.ensureDir();
-    const line: Line = { type: "note", text, at: new Date().toISOString() };
-    await appendFile(this.file(sessionId), JSON.stringify(line) + "\n", "utf8");
+    return this.appendLine(sessionId, { type: "note", text, at: new Date().toISOString() });
+  }
+
+  async appendHandoff(sessionId: string, record: HandoffRecord) {
+    return this.appendLine(sessionId, { type: "handoff", record });
   }
 
   /**
@@ -100,25 +129,45 @@ export class SessionStore {
    * 免得一重新打开会话就把一百多 k 的原始历史重新摘要一遍。
    */
   async appendCompact(sessionId: string, messages: Message[], before: number): Promise<void> {
-    await this.ensureDir();
-    const line: Line = { type: "compact", messages, before, at: new Date().toISOString() };
-    await appendFile(this.file(sessionId), JSON.stringify(line) + "\n", "utf8");
+    return this.appendLine(sessionId, { type: "compact", messages, before, at: new Date().toISOString() });
   }
 
-  async load(sessionId: string): Promise<{ meta: SessionMeta | null; messages: Message[] }> {
+  async load(sessionId: string): Promise<{ meta: SessionMeta | null; messages: Message[]; usage: Usage; interrupted?: HandoffRecord[] }> {
     const raw = await readFile(this.file(sessionId), "utf8").catch(() => "");
     let meta: SessionMeta | null = null;
     const messages: Message[] = [];
+    const pending: HandoffRecord[] = [];
+    let usage: Usage = { inputTokens: 0, outputTokens: 0 };
+    const count = (message: Message) => {
+      const measured = (message as AssistantMessage).usage;
+      if (message.role === "assistant" && measured) addUsage(usage, measured);
+    };
     for (const line of raw.split("\n")) {
       if (!line.trim()) continue;
       try {
         const parsed = JSON.parse(line) as Line;
+        if (parsed.type === "usage") {
+          addUsage(usage, parsed.usage);
+          continue;
+        }
+        // Only a trailing, unfinished tool batch can have recoverable evidence.
+        if (parsed.type === "handoff") {
+          if (pending.length < 8 && line.length <= 8192 && parsed.record) pending.push(parsed.record);
+          continue;
+        }
+        if (parsed.type !== "note") pending.length = 0;
         if (parsed.type === "meta") {
           const { type, ...rest } = parsed;
           meta = rest as SessionMeta;
         } else if (parsed.type === "message") {
           messages.push(parsed.message);
+          count(parsed.message);
         } else if (parsed.type === "compact") {
+          // Ordinary compression changes only model context. Clear/import starts a new ledger.
+          if (parsed.before === 0) {
+            usage = { inputTokens: 0, outputTokens: 0 };
+            parsed.messages.forEach(count);
+          }
           // 检查点之后，历史从压缩后的快照重新开始。
           messages.length = 0;
           messages.push(...parsed.messages);
@@ -127,7 +176,7 @@ export class SessionStore {
         // A torn final line after a crash is expected: skip it.
       }
     }
-    return { meta, messages };
+    return { meta, messages, usage, ...(pending.length ? { interrupted: pending } : {}) };
   }
 
   /** Search only the original, already recorded blocks. A before=0 checkpoint

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { QueryParams } from "./query.ts";
 import type { HarnessEvent } from "./events.ts";
 import type { ToolResultBlock, ToolUseBlock } from "./types.ts";
@@ -13,6 +14,12 @@ import { redactSecrets } from "../util/redact.ts";
 import { lookupHint } from "../util/excerpts.ts";
 import { gateCall, toResultBlock } from "./gate.ts";
 import { toolPool, ToolQueueError } from "./toolPool.ts";
+import { delegationKey } from "./delegationTurn.ts";
+import { AgentTool } from "../tools/agent.ts";
+import { ReadTool, EditTool, WriteTool } from "../tools/fsTools.ts";
+import { BashTool } from "../tools/shell.ts";
+import { fullRead } from "./inputReview.ts";
+import { versions } from "./inferredInputs.ts";
 import { dependencies, waitForDependencies } from "./jobDependencies.ts";
 import {
   checkObservation, collectWriteGroup, PRUNE_BUDGET, pruneResult, toolFeedback, writeTarget, type RepeatTracker,
@@ -60,6 +67,7 @@ export async function* executeToolBatch(
   const prepared = toolUses.map(({ id, name, input, inputError }) =>
     prepareCall(lookup, { id, name, input, inputError }),
   );
+  params.taskBoard?.register(prepared);
 
   // Permissions/hooks run serially (they may prompt the user); execution
   // then partitions into independent groups bounded by serial operations.
@@ -75,6 +83,7 @@ export async function* executeToolBatch(
       });
     });
     if (block) {
+      params.taskBoard?.denied(call);
       block.content = pruneResult(redactSecrets(block.content));
       resultByCall.set(call, block);
       // Blocked calls still surface in the UI: silence would look like a hang.
@@ -99,14 +108,15 @@ export async function* executeToolBatch(
     if ("endIndex" in group) batchIndex = group.endIndex;
     const limit = batch.concurrencySafe ? MAX_PARALLEL_TOOLS : MAX_PARALLEL_WRITES;
 
-    // Compute the mapping once, before any tool can change its input. Only
-    // concurrent, read-only calls can share an outcome, never writes.
+    // After each request passes its own gate, coalesce only identical
+    // delegations in this parallel batch or shareable read-only calls.
     const unique = new Map<PreparedCall, PreparedCall[]>();
     const seen = new Map<string, PreparedCall>();
     for (const call of group.calls) {
       let original = call;
-      if (batch.concurrencySafe && call.tool?.isReadOnly && !call.tool.isDestructive) {
-        const key = call.request.name + ":" + stableKey(call.request.input);
+      const shareAgent = call.tool === AgentTool && call.request.input.fresh !== true;
+      if (batch.concurrencySafe && (shareAgent || (call.tool?.isReadOnly && !call.tool.isDestructive))) {
+        const key = call.request.name + ":" + (call.tool === AgentTool ? delegationKey(call.request.input) : stableKey(call.request.input));
         original = seen.get(key) ?? call;
         seen.set(key, original);
       }
@@ -127,7 +137,7 @@ export async function* executeToolBatch(
         }
       }
     }
-    const outcomes = asCompleted([...unique.keys()], limit, async call => {
+    const run = async (call: PreparedCall) => {
       const { name, input } = call.request;
       try {
         const { jobs, cwd } = params.toolContext;
@@ -148,6 +158,7 @@ export async function* executeToolBatch(
         const dependencyMs = Date.now() - started;
         return await toolPool.run({
           owner: params.toolOwner ?? params.sessionId, name, signal: params.signal,
+          agentAccess: call.tool === AgentTool ? params.toolContext.agentAccess?.(input) : undefined,
           target: writeTarget(call, params.toolContext.cwd), background: input.run_in_background === true,
         }, async queueMs => {
           // Recheck permissions and the circuit breaker after waiting, before any side effects.
@@ -168,17 +179,28 @@ export async function* executeToolBatch(
           durationMs: 0,
         };
       }
-    });
-    for await (const { item: original, value: outcome } of outcomes) {
-      for (const call of unique.get(original)!) {
-        const { id, name } = call.request;
-        const result = original === call ? outcome.result : {
-          ...outcome.result,
-          metadata: { ...outcome.result.metadata, dedupedFrom: original.request.id },
-        };
-        resultByCall.set(call, toResultBlock(id, name, result));
-        yield { type: "tool_end", id, name, result, durationMs: original === call ? outcome.durationMs : 0 };
+    };
+    const calls = [...unique.keys()];
+    const slots = calls.filter(c => c.tool === AgentTool && !(c.request.input.after as string[] | undefined)?.length)
+      .map(c => c.request.id);
+    params.taskBudget?.protect(slots);
+    const outcomes = params.taskBoard ? params.taskBoard.schedule(calls, limit, run) : asCompleted(calls, limit, run);
+    try {
+      for await (const { item: original, value: outcome } of outcomes) {
+        if (original.tool === AgentTool) params.taskBudget?.release(original.request.id);
+        for (const call of unique.get(original)!) {
+          const { id, name } = call.request;
+          const result = original === call ? outcome.result : {
+            ...outcome.result,
+            ...(call.tool === AgentTool ? { content: "[Identical delegation shared in this batch.]\n" + outcome.result.content } : {}),
+            metadata: { ...outcome.result.metadata, dedupedFrom: original.request.id, ...(call.tool === AgentTool ? { reused: true } : {}) },
+          };
+          resultByCall.set(call, toResultBlock(id, name, result));
+          yield { type: "tool_end", id, name, result, durationMs: original === call ? outcome.durationMs : 0 };
+        }
       }
+    } finally {
+      for (const id of slots) params.taskBudget?.release(id);
     }
   }
   return {
@@ -227,7 +249,12 @@ async function timedExecute(
 ): Promise<{ result: ToolResult; durationMs: number }> {
   const started = Date.now();
   // 熔断：同一个工具连续失败多次后先歇一会。
-  const shorted = params.toolHealth?.check(call.request.name);
+  // A child probing several missing files must still be able to read a valid
+  // one. Separate local failures without emitting file paths in breaker text.
+  const scoped = params.toolContext.depth && (call.tool === ReadTool || call.tool === WriteTool || call.tool === EditTool);
+  const healthKey = scoped ? call.request.name + ":" + createHash("sha256").update(String(call.request.input.file_path)).digest("hex")
+    : call.request.name;
+  const shorted = params.toolHealth?.check(call.request.name, Date.now(), healthKey);
   if (shorted) {
     return {
       result: { content: "<tool_use_error>" + shorted + "</tool_use_error>", isError: true },
@@ -240,11 +267,44 @@ async function timedExecute(
     params.approvals?.record({ tool: call.request.name, origin: params.toolContext.depth ? "subagent" : "main", behavior: "deny", reason });
     return { result: { content: "操作已取消或权限、目标发生变化，请重新发起请求。", isError: true }, durationMs: 0 };
   }
+  const gate = params.taskBoard?.reviews.gate;
+  const delegate = params.toolContext.runSubagent;
+  const evidence = params.inferred ?? (gate?.active ? gate : undefined);
+  const root = params.toolContext.workspaceRoot;
+  const test = call.tool === BashTool && !call.request.input.run_in_background
+    ? gate?.startTest(String(call.request.input.command), params.toolContext.cwd, versions(root)) : undefined;
+  if (call.tool === BashTool && params.handoff?.startCommand(call.request.input, params.toolContext.cwd) === false) {
+    return { result: { content: "Repair required before rerunning this test. No command started.", isError: true }, durationMs: 0 };
+  }
+  const mutation = call.tool === EditTool || call.tool === WriteTool;
+  const conflict = mutation && params.toolContext.depth > 0 ? params.progress?.conflict.bind(params.progress) : undefined;
   const result = await params.operations!.run(call, params.toolContext.cwd, operation => executeCall(call, {
     resultBudget: PRUNE_BUDGET,
     ...params.toolContext, ...operation, transferable, signal: params.signal, readRules: params.permission.rules, checkApproval: call.checkApproval,
-    checkFileVersion: (path, version) => checkObservation(state.readFiles, path, version),
+    runSubagent: call.tool === AgentTool && delegate ? (prompt, opts) => delegate(prompt, opts, call.request.id) : delegate,
+    sharedEdits: mutation ? params.toolContext.sharedEdits : undefined, onWriteConflict: conflict,
+    onCommittedText: mutation
+      ? (file, version, text) => {
+        evidence?.observe(root, file, version, text, true);
+        const fingerprint = params.progress?.commit(file, text);
+        params.handoff?.commit(file, version, fingerprint);
+      } : undefined,
+    checkFileVersion: (path, version) => {
+      const blocked = checkObservation(state.readFiles, path, version);
+      if (blocked && state.readFiles.has(path)) conflict?.(path, "version");
+      return blocked;
+    },
   }));
+  test?.(result);
+  if (call.tool === BashTool) {
+    const command = String(call.request.input.command);
+    const counts = params.progress?.command(command, result);
+    params.handoff?.commandResult(command, counts);
+  }
+  if (evidence && call.tool === ReadTool) {
+    const read = fullRead(result, call.request.input);
+    if (read) evidence.observe(root, read.file, read.version, read.text, false);
+  }
   if (result.metadata?.replayBlocked) return { result, durationMs: 0 };
   if (result.metadata?.permissionChanged) {
     params.approvals?.record({
@@ -254,7 +314,7 @@ async function timedExecute(
     return { result, durationMs: Date.now() - started };
   }
   if (!result.metadata?.resourceBlocked && !result.metadata?.observationBlocked && !params.signal.aborted) {
-    params.toolHealth?.record(call.request.name, Boolean(result.isError));
+    params.toolHealth?.record(healthKey, Boolean(result.isError));
   }
 
   const post = await runHooks(

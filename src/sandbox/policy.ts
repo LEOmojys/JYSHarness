@@ -37,6 +37,9 @@ export function scrubEnv(
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(base)) {
     if (value === undefined) continue;
+    // A tool starts an independent process. Inheriting Node's test worker
+    // marker makes nested node --test silently skip every file and exit 0.
+    if (key.toUpperCase() === "NODE_TEST_CONTEXT") continue;
     // 自己的 provider key 一律不传（任何模式）
     if (HARNESS_KEY_ENV.test(key)) continue;
     if (mode !== "danger-full-access" && SECRET_KEY.test(key)) continue;

@@ -10,13 +10,22 @@ const { groupTurns, splitTurn } = runInNewContext(source + "\n;({ groupTurns, sp
 test("UI settings: an untouched automatic window is omitted and an intentional reset sends zero", () => {
   const script = readFileSync(new URL("../src/server/ui/settings.js", import.meta.url), "utf8");
   const window = { value: "1000000", dataset: {} as Record<string, string> };
+  const count = { value: "3", dataset: {} as Record<string, string> };
+  const budget = { value: "120000", dataset: {} as Record<string, string> };
   assert.doesNotMatch(script, /cfgBudget|工作预算/);
   const collect = runInNewContext(script + "\n;collectSettings", {
     appConfig: { session: "a" }, document: { querySelectorAll: () => [] },
-    $: (id: string) => id === "cfgWindow" ? window : { value: "" },
+    $: (id: string) => id === "cfgWindow" ? window : id === "cfgMaxDelegations" ? count : id === "cfgTaskTokens" ? budget : { value: "" },
   });
   assert.ok(!Object.hasOwn(collect(), "contextWindow"));
   assert.ok(!Object.hasOwn(collect(), "contextBudget"));
+  assert.ok(!Object.hasOwn(collect(), "taskTokenBudget"));
+  assert.ok(!Object.hasOwn(collect(), "maxDelegations"));
+  count.dataset.edited = budget.dataset.edited = "1";
+  assert.equal(collect().maxDelegations, 3);
+  assert.equal(collect().taskTokenBudget, 120000);
+  budget.value = "";
+  assert.equal(collect().taskTokenBudget, 0);
   window.dataset.edited = "true";
   assert.equal(collect().contextWindow, 1_000_000);
   window.value = "";

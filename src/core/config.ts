@@ -44,6 +44,9 @@ export interface HarnessSettings {
   fallbackModel?: string;
   /** 子 Agent 的轮次上限（默认 25）。 */
   subagentMaxTurns?: number;
+  /** Per user message, independent of parallelism. */
+  maxDelegations?: number;
+  taskTokenBudget?: number;
   /** 子 Agent 使用的模型（留空 = 与主 Agent 相同）。 */
   subagentModel?: string;
   /** 子 Agent 的硬超时毫秒数（默认 600000 = 10 分钟）。 */

@@ -119,6 +119,7 @@ test("a broken segment never replaces the original snapshot, even after restart"
   assert.equal(s.stats.outputTokens,180);
   const reloaded=await makeSession(p,s.workspaceRoot,s.sessionId);
   assert.deepEqual(reloaded.messages,history);
+  assert.equal(reloaded.stats.outputTokens,180);
 });
 
 test("revoking the task during the first segment prevents later calls",async()=>{

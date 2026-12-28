@@ -46,7 +46,7 @@ export async function runServe(argv: string[], desktop: boolean): Promise<void> 
 
   const makeSession = async (
     workspaceRoot?: string,
-    resume?: { sessionId: string; resumeMessages: import("../core/types.ts").Message[] },
+    resume?: { sessionId: string; resumeMessages: import("../core/types.ts").Message[]; resumeUsage?: import("../core/types.ts").Usage },
   ): Promise<Session> => {
     const root = workspaceRoot ?? runtime.session.workspaceRoot;
     const { loaded, settings } = loadRuntimeSettings(args, root, logger);
@@ -55,6 +55,7 @@ export async function runServe(argv: string[], desktop: boolean): Promise<void> 
       workspaceRoot: root,
       sessionId: resume?.sessionId,
       resumeMessages: resume?.resumeMessages,
+      resumeUsage: resume?.resumeUsage,
       settings,
       managedPermissions: loaded.managedPermissions,
       rules: loaded.rules,

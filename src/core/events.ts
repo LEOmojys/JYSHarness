@@ -16,6 +16,8 @@ export type TerminalReason =
   | "prompt_too_long"
   | "model_error"
   | "stop_hook_prevented"
+  | "review_required"
+  | "stalled"
   | "max_output_tokens"
   | "blocking_limit";
 
@@ -39,6 +41,7 @@ export type HarnessEvent =
   | {
       type: "usage";
       usage: Usage;
+      source?: "summary" | "discarded";
       totalInput: number;
       totalOutput: number;
       cacheRead: number;

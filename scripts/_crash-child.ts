@@ -20,7 +20,6 @@ const session = new Session({
   logger: new Logger("error"),
   approve: async () => "allow",
   store: new SessionStore(path.join(ws, ".harness", "sessions")),
-  enableSubagent: false,
 });
 await session.init();
 console.log("CHILD_SESSION=" + session.sessionId);
@@ -32,16 +31,17 @@ for await (const _ev of session.send("第一轮：建个文件", new AbortContro
 }
 console.log("CHILD_TURN1_DONE messages=" + session.messages.length);
 
-// 第二轮：换成一个 60 秒才回的 provider，父进程会在这一轮中间强杀
-const slow = {
-  id: "slow",
-  model: "slow-1",
-  async *stream() {
-    await new Promise((r) => setTimeout(r, 60_000));
-    yield { type: "done" as const, message: { role: "assistant" as const, content: [{ type: "text" as const, text: "late" }], stopReason: "end_turn" } };
-  },
-};
-session.setProvider(slow as never, "slow-1");
-for await (const _ev of session.send("第二轮：这一轮会被杀", new AbortController().signal)) {
+// 在第一次失败落盘、接手者尚未完成时终止进程。
+session.setProvider(new MockProvider([
+  { toolCalls: [{ name: "Agent", input: { task_id: "api", prompt: "write the three files", scope: ["out"],
+    acceptance_criteria: ["written:out/config", "written:out/changed", "written:out/missing"] } }] },
+  { toolCalls: ["config", "changed"].map(name => ({ name: "Write",
+    input: { file_path: "out/" + name, content: "child-only-body" } })) },
+  { text: "partial" },
+  { text: "late", delayMs: 60_000 },
+]), "mock-1");
+for await (const _ev of session.send("第二轮：这一轮会被杀", new AbortController().signal, undefined, ev => {
+  if (ev.type === "subagent_start" && ev.label.endsWith("(2/2)")) console.log("RECOVERY_STARTED");
+})) {
   /* drain */
 }

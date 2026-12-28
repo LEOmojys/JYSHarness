@@ -3,10 +3,10 @@
  *
  * 为什么需要：stats 只存在内存里，进程重启后从转录恢复会话时全是 0 —— 于是
  * 历史会话的面板显示"0 轮 0 步 / 0 tok"，而对话明明就在那里。
- * assistant 消息里带着 usage（provider 返回时写入并落盘），所以 token 可以精确累加；
+ * 这里仅重建可见消息，SessionStore 另从完整转录累计压缩前用量和独立调用记录。
  * 模型用时 / 工具用时 / TTFT 没有落盘，恢复时只能保持 0，这是已知边界。
  */
-import type { Message } from "./types.ts";
+import { addUsage, type AssistantMessage, type Message } from "./types.ts";
 
 export interface RebuiltStats {
   turns: number;
@@ -40,12 +40,8 @@ export function statsFromMessages(messages: Message[]): RebuiltStats {
         out.steps++;
       }
     }
-    const usage = (message as { usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheCreationTokens?: number } }).usage;
-    if (!usage) continue;
-    out.inputTokens += usage.inputTokens ?? 0;
-    out.outputTokens += usage.outputTokens ?? 0;
-    out.cacheReadTokens += usage.cacheReadTokens ?? 0;
-    out.cacheCreationTokens += usage.cacheCreationTokens ?? 0;
+    const usage = (message as AssistantMessage).usage;
+    if (usage) addUsage(out, usage);
   }
   return out;
 }

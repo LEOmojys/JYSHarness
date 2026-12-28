@@ -51,7 +51,11 @@ export function windowOverrides(layers: WindowSettings[]): Record<string, number
   return pins;
 }
 
-export function validateBudgetSettings(patch: WindowSettings & { maxTokens?: number }): string | undefined {
+export function validateBudgetSettings(patch: WindowSettings & { maxTokens?: number; maxDelegations?: number; taskTokenBudget?: number }): string | undefined {
+  if (patch.maxDelegations !== undefined && (!Number.isSafeInteger(patch.maxDelegations) || patch.maxDelegations < 0))
+    return "maxDelegations 必须是非负整数。";
+  if (patch.taskTokenBudget !== undefined && (!Number.isSafeInteger(patch.taskTokenBudget) || patch.taskTokenBudget < 0))
+    return "taskTokenBudget 必须是非负整数，填 0 恢复自动设置。";
   if (patch.contextWindow !== undefined && patch.contextWindow !== 0 && !validWindow(patch.contextWindow))
     return "上下文窗口须为至少 2,000 的整数，填 0 恢复自动设置。";
   if (patch.maxTokens !== undefined && (!Number.isSafeInteger(patch.maxTokens) || patch.maxTokens < 1))
@@ -68,6 +72,8 @@ export interface BehaviorConfig {
   sandboxMode: string;
   maxTurns: number;
   maxTokens: number;
+  maxDelegations?: number;
+  taskTokenBudget?: number;
   temperature: number;
   /** 推理强度（留空 = 用端点默认）。 */
   reasoningEffort?: ReasoningEffort;
@@ -114,6 +120,8 @@ export interface ConfigPatch {
   reasoningEffort?: ReasoningEffort | "";
   fallbackModel?: string;
   subagentMaxTurns?: number;
+  maxDelegations?: number;
+  taskTokenBudget?: number;
   subagentModel?: string;
   subagentTimeoutMs?: number;
   enableSubagent?: boolean;
@@ -338,6 +346,8 @@ export function readAppConfig(opts: ReadConfigOptions): AppConfig {
       sandboxMode: merged.sandboxMode ?? "workspace-write",
       maxTurns: Number(merged.maxTurns ?? 60),
       maxTokens: Number(merged.maxTokens ?? 8192),
+      maxDelegations: merged.maxDelegations ?? 8,
+      taskTokenBudget: merged.taskTokenBudget,
       temperature: Number(merged.temperature ?? 0.2),
       reasoningEffort:
         typeof merged.reasoningEffort === "string" && merged.reasoningEffort
@@ -393,6 +403,8 @@ export function saveAppConfig(workspaceRoot: string, patch: ConfigPatch, active?
   if (patch.sandboxMode) current.sandboxMode = patch.sandboxMode;
   if (patch.maxTurns !== undefined) current.maxTurns = patch.maxTurns;
   if (patch.maxTokens !== undefined) current.maxTokens = patch.maxTokens;
+  if (patch.maxDelegations !== undefined) current.maxDelegations = patch.maxDelegations;
+  if (patch.taskTokenBudget !== undefined) current.taskTokenBudget = patch.taskTokenBudget;
   if (patch.temperature !== undefined) current.temperature = patch.temperature;
   if (patch.reasoningEffort !== undefined) current.reasoningEffort = patch.reasoningEffort;
   if (patch.fallbackModel !== undefined) current.fallbackModel = patch.fallbackModel;

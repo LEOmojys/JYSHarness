@@ -3,7 +3,8 @@
  * previous content first, so the user can undo an agent action and the UI can
  * show a real diff instead of "trust me, it changed".
  */
-import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync } from "node:fs";
+import { lstatSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, unlinkSync, chmodSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 import { guardPath, type SandboxPolicy } from "../sandbox/paths.ts";
@@ -11,7 +12,10 @@ import { redactSecrets } from "../util/redact.ts";
 
 export interface Checkpoint {
   path: string;
-  before: string | null;
+  before: Buffer | null;
+  mode?: number;
+  after?: string | null;
+  afterSize?: number;
   at: number;
 }
 
@@ -68,6 +72,40 @@ export type CheckpointFrame = Checkpoint[];
 
 const frames = new AsyncLocalStorage<CheckpointFrame>();
 
+function fingerprint(data: Buffer | string | null) {
+  return data === null ? null : createHash("sha256").update(data).digest("hex");
+}
+
+function snapshot(file: string, expectedSize?: number) {
+  const stat = lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return { bytes: null, mode: undefined };
+  if (!stat.isFile()) throw new Error("Expected a regular file");
+  if (expectedSize !== undefined && stat.size !== expectedSize) throw new Error("File size changed since edit");
+  return { bytes: readFileSync(file), mode: stat.mode & 0o777 };
+}
+
+function restore(f: Checkpoint) {
+  const check = () => {
+    if (fingerprint(snapshot(f.path, f.afterSize).bytes) !== f.after) throw new Error("File changed since edit");
+  };
+  if (f.before === null) {
+    check();
+    unlinkSync(f.path);
+    return;
+  }
+  const tmp = path.join(path.dirname(f.path), ".jys-undo-" + randomUUID());
+  const fd = openSync(tmp, "wx", 0o600);
+  try {
+    try { writeFileSync(fd, f.before); } finally { closeSync(fd); }
+    if (f.mode !== undefined && process.platform !== "win32") chmodSync(tmp, f.mode);
+    check();
+    renameSync(tmp, f.path);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch { /* best effort */ }
+    throw err;
+  }
+}
+
 export class CheckpointStore {
   private stack: { files: Checkpoint[]; id: string }[] = [];
   private seq = 0;
@@ -83,19 +121,16 @@ export class CheckpointStore {
   }
 
   /** Called by a tool *before* it writes. Idempotent per path per call. */
-  record(absPath: string): void {
+  record(absPath: string, intended?: string): string | null | undefined {
     // 用异步上下文里的帧；没有上下文（工具被直接调用）就不记录 ——
     // 以前这里还有一个实例级 `current` 兜底，但它从来没有被赋过非 null 值。
     const frame = frames.getStore();
     if (!frame) return;
     if (frame.some((c) => c.path === absPath)) return;
-    let before: string | null = null;
-    try {
-      before = existsSync(absPath) ? readFileSync(absPath, "utf8") : null;
-    } catch {
-      before = null;
-    }
-    frame.push({ path: absPath, before, at: Date.now() });
+    const { bytes, mode } = snapshot(absPath);
+    frame.push({ path: absPath, before: bytes, mode, at: Date.now(),
+      after: intended === undefined ? undefined : fingerprint(intended) });
+    return bytes?.toString("utf8") ?? null;
   }
 
   /** Close the given call frame and return the realized file changes. */
@@ -105,18 +140,23 @@ export class CheckpointStore {
     const changed: Checkpoint[] = [];
     const changes: FileChange[] = [];
     for (const f of files) {
-      let after: string | null = null;
+      let after: Buffer | null;
       try {
-        after = existsSync(f.path) ? readFileSync(f.path, "utf8") : null;
+        after = snapshot(f.path).bytes;
       } catch {
-        after = null;
+        continue;
       }
-      if (after === f.before) continue;
+      if (after === null ? f.before === null : f.before?.equals(after)) continue;
+      const actual = fingerprint(after);
+      // Never adopt an unrelated edit that landed between rename and commitCall.
+      if (f.after !== undefined && f.after !== actual) continue;
+      f.after = actual;
+      f.afterSize = after?.length;
       changed.push(f);
       changes.push({
         path: f.path,
         created: f.before === null,
-        diff: diffLines(redactSecrets(f.before ?? ""), redactSecrets(after ?? "")),
+        diff: diffLines(redactSecrets(f.before?.toString() ?? ""), redactSecrets(after?.toString() ?? "")),
       });
     }
     // Failed atomic replacements and no-op writes must not consume an undo step.
@@ -146,12 +186,7 @@ export class CheckpointStore {
         continue;
       }
       try {
-        if (f.before === null) {
-          if (existsSync(f.path)) unlinkSync(f.path);
-        } else {
-          mkdirSync(path.dirname(f.path), { recursive: true });
-          writeFileSync(f.path, f.before, "utf8");
-        }
+        restore(f);
         restored.push(f.path);
       } catch {
         // 保留失败项供用户修复权限/占用后再次 undo；其他文件仍可先恢复。

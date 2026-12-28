@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { setImmediate as tick } from "node:timers/promises";
 import { ToolCapacity, ToolPool } from "../src/core/toolPool.ts";
+import { resolve } from "node:path";
 
 function latch() {
   let release!: () => void;
@@ -13,6 +14,27 @@ function latch() {
 function request(owner: string, name = "Read", signal = new AbortController().signal) {
   return { owner, name, signal };
 }
+
+test("agent scopes: overlapping reads can run, writer waits without occupying a slot, cancellation frees the queue", async () => {
+  const pool = new ToolPool({ HARNESS_MAX_SUBAGENTS: "3" });
+  const gate = latch();
+  const started: string[] = [];
+  const queue = (id: string, path: string, write: boolean, signal?: AbortSignal) => pool.run({
+    ...request(id, "Agent", signal), agentAccess: { paths: [resolve(path)], write },
+  }, async () => { started.push(id); await gate.wait; });
+  const controller = new AbortController();
+  const reads = [queue("A", "src", false), queue("B", "src/a", false)];
+  const cancelled = queue("C", "src/a/file", true, controller.signal);
+  const writer = queue("D", "src/a", true);
+  const independent = queue("E", "src2", true);
+  await tick();
+  assert.deepEqual(started, ["A", "B", "E"]);
+  controller.abort();
+  await assert.rejects(cancelled, /取消/);
+  gate.release();
+  await Promise.all([...reads, writer, independent]);
+  assert.deepEqual(started, ["A", "B", "E", "D"]);
+});
 
 test("a busy session yields to waiting owners, then rotates in order", async () => {
   const pool = new ToolPool({ HARNESS_MAX_PARALLEL_TOOLS: "1" });

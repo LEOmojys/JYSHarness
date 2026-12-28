@@ -27,6 +27,8 @@ const REASON_LABEL = {
   prompt_too_long: "上下文超长",
   model_error: "模型错误",
   stop_hook_prevented: "被 Stop Hook 阻止",
+  review_required: "依赖变更尚未通过复核",
+  stalled: "子任务反复修改后测试仍未改善",
   max_output_tokens: "输出被截断（多次续写仍不够）",
 };
 
@@ -76,7 +78,8 @@ function noticeText(ev) {
     case "turn_failed":
       return "本轮执行失败：" + (p.message || "");
     case "undo_done":
-      return "已撤销 " + p.id + "：恢复 " + p.count + " 个文件" + (p.skipped ? "，另有 " + p.skipped + " 个文件待重试" : "");
+      return "撤销 " + p.id + "，已恢复 " + p.count + " 个文件" +
+        (p.skipped ? "，跳过 " + p.skipped + " 个文件。请检查后续修改、权限或文件占用。" : "");
     case "undo_none":
       return "没有可撤销的改动";
     case "mcp_failed":
@@ -814,8 +817,8 @@ function handleEvent(ev) {
     case "timing": {
       // 模型/工具用时、TTFT、步数：每轮结束推一次，同样即时反映。
       if (!state || !state.stats) break;
-      Object.assign(state.stats, { modelMs: ev.modelMs, toolMs: ev.toolMs, ttftAvgMs: ev.ttftAvgMs, steps: ev.steps });
-      if (state.cost) state.cost.tps = state.stats.modelMs > 0 ? Math.round((state.stats.outputTokens || 0) / (state.stats.modelMs / 1000)) : 0;
+      Object.assign(state.stats, { modelMs: ev.modelMs, toolMs: ev.toolMs, ttftAvgMs: ev.ttftAvgMs, steps: ev.steps, restored: false });
+      if (state.cost) state.cost.tps = ev.tps ?? 0;
       renderStatsChip(state);
       break;
     }
@@ -1660,7 +1663,7 @@ function renderStatsPop(state) {
     "<div class=\"stats-row\"><span>模型用时</span><b>" + (st.restored ? "—" : dur(st.modelMs)) + "</b></div>" +
     "<div class=\"stats-row\"><span>工具调用用时</span><b>" + (st.restored ? "—" : dur(st.toolMs)) + "</b></div>" +
     "<div class=\"stats-row\"><span>首 token 平均（TTFT）</span><b>" + (st.restored ? "—" : dur(st.ttftAvgMs)) + "</b></div>" +
-    "<div class=\"stats-row\"><span>输出速度（TPS）</span><b>" + (k.tps || 0) + " tok/s</b></div>" +
+    "<div class=\"stats-row\"><span>本轮输出速度（TPS）</span><b>" + (st.restored ? "—" : (k.tps || 0) + " tok/s") + "</b></div>" +
     "<div class=\"stats-sep\"></div>" +
     "<h5><span>Token 用量</span><span>" + fmt(total) + " tok</span></h5>" +
     "<div class=\"stats-row\"><span>缓存命中</span><b>" + pct(k.cacheReadTokens || 0) + "</b></div>" +

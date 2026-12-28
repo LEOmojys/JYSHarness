@@ -21,6 +21,13 @@ let tmpSeq = 0;
  * 临时文件异步写入，最终版本核对和替换之间不让出事件循环。替换失败时保留原文件。
  */
 async function writeFileAtomic(abs: string, content: string, before: Stats | null, ctx: ToolContext) {
+  if (ctx.withinScope?.(abs) === false) throw new Error("Outside delegated scope.");
+  const prior = before ? fileVersion(before) : null;
+  const rejected = ctx.sharedEdits?.check(abs, prior, content);
+  if (rejected) {
+    ctx.onWriteConflict?.(abs, "sibling");
+    return { content: rejected, isError: true, metadata: { observationBlocked: true, outcomeUnknown: false } };
+  }
   const tmp = path.join(path.dirname(abs), "." + path.basename(abs) + ".jys-tmp-" + process.pid + "-" + ++tmpSeq);
   const handle = await open(tmp, "wx", before ? before.mode & 0o777 : undefined);
   let committed = false;
@@ -32,16 +39,20 @@ async function writeFileAtomic(abs: string, content: string, before: Stats | nul
       await handle.close();
     }
     ctx.signal?.throwIfAborted();
-    if (ctx.checkApproval?.() === false) throw new Error("Permission or target changed before file commit.");
+    if (ctx.checkApproval?.() === false || ctx.withinScope?.(abs) === false) throw new Error("Permission or target changed before file commit.");
     const current = statSync(abs, {throwIfNoEntry:false});
-    if ((current ? fileVersion(current) : null) !== (before ? fileVersion(before) : null)) {
-      throw new Error("File changed during edit. Read it again before retrying.");
+    if ((current ? fileVersion(current) : null) !== prior) {
+      ctx.onWriteConflict?.(abs, "version");
+      return { content: "File changed during edit. Read it again before retrying.", isError: true,
+        metadata: { observationBlocked: true, outcomeUnknown: false } };
     }
-    ctx.checkpoints?.record(abs);
+    const original = ctx.checkpoints?.record(abs, content);
     renameSync(tmp, abs);
     committed = true;
     const version = fileVersion(statSync(abs));
     ctx.onFileCommit?.(abs, version);
+    ctx.sharedEdits?.commit(abs, prior, version, original, content);
+    ctx.onCommittedText?.(abs, version, content);
     return [{path:abs,version}];
   } finally {
     if (!committed) await unlink(tmp).catch(() => {});
@@ -53,10 +64,22 @@ function pathCheck(
   ctx: ToolContext,
   access: "read" | "write",
 ): PermissionDecision | null {
-  const raw = str(input, "file_path") || str(input, "path");
-  if (!raw) return null;
+  const raw = str(input, "file_path", str(input, "path"));
+  if (!raw.trim()) return { behavior: "deny", reason: "tool_check_deny", message: "A nonempty path is required." };
   const abs = path.isAbsolute(raw) ? raw : path.resolve(ctx.cwd, raw);
+  if (ctx.withinScope?.(abs) === false) return {
+    behavior: "deny", reason: "tool_check_deny", message: "Outside delegated scope or linked path. Use an explicitly allowed path.",
+  };
+  const dependencyError = access === "write" && ctx.dependencyWriteError?.(path.resolve(abs));
+  if (dependencyError) return { behavior: "deny", reason: "tool_check_deny", message: dependencyError };
   return guardPath(abs, { access, policy: ctx.sandbox }).decision;
+}
+
+function fileTarget(input: Record<string, unknown>, ctx: ToolContext) {
+  const requested = path.resolve(ctx.cwd, str(input, "file_path"));
+  const abs = realResolve(requested);
+  if (ctx.withinScope && (!ctx.withinScope(requested) || !ctx.withinScope(abs))) throw new Error("Outside delegated scope.");
+  return abs;
 }
 
 export const ReadTool: Tool = {
@@ -79,8 +102,7 @@ export const ReadTool: Tool = {
   isConcurrencySafe: () => true,
   toolCheck: (input, ctx) => pathCheck(input, ctx, "read"),
   async call(input, ctx) {
-    const raw = str(input, "file_path");
-    const abs = realResolve(path.isAbsolute(raw) ? raw : path.resolve(ctx.cwd, raw));
+    const abs = fileTarget(input, ctx);
     const info = await stat(abs).catch(() => null);
     if (!info) return { content: "Error: file not found: " + abs, isError: true };
     if (info.isDirectory()) return { content: "Error: path is a directory: " + abs, isError: true };
@@ -123,8 +145,7 @@ export const WriteTool: Tool = {
   isConcurrencySafe: () => false,
   toolCheck: (input, ctx) => pathCheck(input, ctx, "write"),
   async call(input, ctx) {
-    const raw = str(input, "file_path");
-    const abs = realResolve(path.isAbsolute(raw) ? raw : path.resolve(ctx.cwd, raw));
+    const abs = fileTarget(input, ctx);
     const content = str(input, "content");
     const info = await stat(abs).catch(err => {
       if (err.code === "ENOENT") return null;
@@ -142,8 +163,14 @@ export const WriteTool: Tool = {
         return { content: "Blocked: masked values cannot replace credentials. Use Edit on non-sensitive lines.", isError: true };
       }
     }
+    if (ctx.withinScope?.(abs) === false || ctx.checkApproval?.() === false) {
+      return { content: "Permission or scope changed before write.", isError: true, metadata: { permissionChanged: true } };
+    }
+    const rejected = ctx.repairError?.(abs, content);
+    if (rejected) return { content: rejected, isError: true, metadata: { outcomeUnknown: false } };
     await mkdir(path.dirname(abs), { recursive: true });
     const observations = await writeFileAtomic(abs, content, info, ctx);
+    if (!Array.isArray(observations)) return observations;
     return {
       content: "Wrote " + Buffer.byteLength(content, "utf8") + " bytes to " + abs,
       metadata: { observations, bytes: Buffer.byteLength(content, "utf8") },
@@ -191,10 +218,13 @@ export const EditTool: Tool = {
     return null;
   },
   async call(input, ctx) {
-    const raw = str(input, "file_path");
-    const abs = realResolve(path.isAbsolute(raw) ? raw : path.resolve(ctx.cwd, raw));
+    const abs = fileTarget(input, ctx);
     const info = await stat(abs).catch(() => null);
-    if (!info) return { content: "Error: file not found: " + abs, isError: true };
+    if (!info) {
+      const blocked = ctx.checkFileVersion?.(abs, null);
+      if (blocked) return { content: blocked, isError: true, metadata: { observationBlocked: true } };
+      return { content: "Error: file not found: " + abs, isError: true };
+    }
     if (!info.isFile()) return {content:"Error: expected a regular file",isError:true};
     const blocked = ctx.checkFileVersion?.(abs, fileVersion(info));
     if (blocked) return {content:blocked,isError:true,metadata:{observationBlocked:true}};
@@ -256,7 +286,11 @@ export const EditTool: Tool = {
       snippets.push(label + "around line " + lineNo + ":\n" +
         nearby.map((line, i) => String(start + i + 1).padStart(5) + "\t" + line).join("\n"));
     }
-    const observations = await writeFileAtomic(abs, hadBom ? "\uFEFF" + updated : updated, info, ctx);
+    const content = hadBom ? "\uFEFF" + updated : updated;
+    const rejected = ctx.repairError?.(abs, content);
+    if (rejected) return { content: rejected, isError: true, metadata: { outcomeUnknown: false } };
+    const observations = await writeFileAtomic(abs, content, info, ctx);
+    if (!Array.isArray(observations)) return observations;
     return {
       content: "Updated " + abs + " (" + total + " replacement" + (total > 1 ? "s" : "") + ") " + snippets.join("\n\n"),
       metadata: { observations, replacements: total },
@@ -307,6 +341,7 @@ function walk(dir: string, out: string[], limit: number, ctx: ToolContext, tool:
     if (out.length >= limit) return;
     if (e.isSymbolicLink() || IGNORED_DIRS.has(e.name)) continue;
     const abs = path.join(dir, e.name);
+    if (ctx.withinScope?.(abs) === false) continue;
     if (protectedRead(abs, abs) || restrictedSearchPath(ctx.readRules, tool, ctx.workspaceRoot, abs)) continue;
     if (e.isDirectory()) {
       walk(abs, out, limit, ctx, tool);
@@ -337,6 +372,7 @@ export const GlobTool: Tool = {
     // 相对路径必须相对会话 cwd，而不是服务进程的 cwd（否则会扫错目录）。
     const rawBase = str(input, "path");
     const base = realResolve(rawBase ? (path.isAbsolute(rawBase) ? rawBase : path.resolve(ctx.cwd, rawBase)) : ctx.cwd);
+    if (ctx.withinScope?.(base) === false) return { content: "Outside delegated scope.", isError: true };
     const all: string[] = [];
     walk(base, all, 20000, ctx, "Glob");
     let matches: string[];
@@ -384,6 +420,7 @@ export const GrepTool: Tool = {
     }
     const rawBase = str(input, "path");
     const base = realResolve(rawBase ? (path.isAbsolute(rawBase) ? rawBase : path.resolve(ctx.cwd, rawBase)) : ctx.workspaceRoot);
+    if (ctx.withinScope?.(base) === false) return { content: "Outside delegated scope.", isError: true };
     const include = str(input, "include");
     const maxResults = Math.min(1000, Math.max(1,Math.floor(num(input, "max_results", 100))));
     const defaultContext = maxResults > 0 && maxResults <= 8 ? 8 : 0;
@@ -406,6 +443,8 @@ export const GrepTool: Tool = {
     const hits: string[] = [];
     const excerpts: string[] = [];
     const observations: { path: string; version: string }[] = [];
+    // A matching line is a possible input, not sufficient evidence to edit.
+    const searchInputs: typeof observations = [];
     const hitLimit = Math.min(35_000, (ctx.resultBudget ?? 50_000) - 512);
     let usedChars = 0;
     let omitted = false, skipped = 0, hitChars = 0;
@@ -413,6 +452,7 @@ export const GrepTool: Tool = {
       ctx.signal?.throwIfAborted();
       if (hits.length >= maxResults || hitChars >= hitLimit) break;
       if (includeRe && !includeRe.test(path.basename(file))) continue;
+      if (ctx.withinScope?.(file) === false) continue;
       try {
         const st = await stat(file);
         if (!st.isFile()) continue;
@@ -425,7 +465,10 @@ export const GrepTool: Tool = {
           hitChars += row.length+1;
           if (hitChars >= hitLimit) break;
         }
-        if (!context) continue;
+        if (!context) {
+          if (ctx.depth > 0 && searchInputs.length < 8) searchInputs.push({ path: path.resolve(file), version: fileVersion(st) });
+          continue;
+        }
         const excerpt = rel + ":\n" + result.shown.join("\n");
         if (usedChars + excerpt.length > 14_000) {
           omitted = true;
@@ -446,7 +489,7 @@ export const GrepTool: Tool = {
     return {
       content: output + (omitted || hitChars>=hitLimit ? "\n[Some results omitted. Narrow path or use Read.]" : "") +
         (skipped ? "\n[Skipped "+skipped+" unreadable, binary or oversized-line files.]" : ""),
-      metadata: { count:hits.length, observations, skipped },
+      metadata: { count:hits.length, observations, skipped, ...(searchInputs.length ? { searchInputs } : {}) },
     };
   },
 };

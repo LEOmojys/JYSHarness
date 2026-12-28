@@ -1,4 +1,11 @@
 import { memoryPressure, positiveLimit } from "../sandbox/resources.ts";
+import { isInside } from "../sandbox/paths.ts";
+
+export interface AgentAccess { paths: string[]; write: boolean }
+
+function overlaps(a: AgentAccess, b: AgentAccess) {
+  return (a.write || b.write) && a.paths.some(p => b.paths.some(q => isInside(p, q) || isInside(q, p)));
+}
 
 type Kind = "ordinary" | "scan" | "write" | "network" | "shell" | "agent";
 
@@ -6,6 +13,7 @@ interface Request {
   owner: string;
   name: string;
   target?: string | null;
+  agentAccess?: AgentAccess;
   background?: boolean;
   signal: AbortSignal;
 }
@@ -72,6 +80,7 @@ export class ToolPool {
   private readonly limits: Record<Kind, number>;
   private readonly running: Record<Kind, number> = { ordinary: 0, scan: 0, write: 0, network: 0, shell: 0, agent: 0 };
   private readonly targets = new Set<string>();
+  private readonly ranges = new Set<Entry>();
   private readonly queues = new Map<string, Set<Entry>>();
   private lastOwner?: string;
   private active = 0;
@@ -144,6 +153,8 @@ export class ToolPool {
         if (kind !== "agent" && this.active >= this.capacity.limit) continue;
         if (this.running[kind] >= this.limits[kind]) continue;
         if (request.target && this.targets.has(request.target)) continue;
+        const access = request.agentAccess;
+        if (access && [...this.ranges].some(e => overlaps(access, e.request.agentAccess!))) continue;
         if (owner !== this.lastOwner) return entry;
         fallback = entry;
         break;
@@ -184,13 +195,16 @@ export class ToolPool {
       }
       this.lastOwner = owner;
       if (target) this.targets.add(target);
+      if (entry.request.agentAccess) this.ranges.add(entry);
       if (entry.kind !== "agent") this.active++;
       this.running[entry.kind]++;
       entry.start();
     }
   }
 
-  private release({ kind, request }: Entry): void {
+  private release(entry: Entry): void {
+    const { kind, request } = entry;
+    this.ranges.delete(entry);
     if (request.target) this.targets.delete(request.target);
     if (kind !== "agent") this.active--;
     this.running[kind]--;

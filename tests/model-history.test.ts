@@ -100,14 +100,18 @@ test("normal session projects the same history for token counting and streaming 
 });
 
 test("DeepSeek keeps an affordable tool prefix intact and still projects it under pressure", async () => {
-  const history = Array.from({ length: 8 }, (_, i) => batch(i)).flat();
-  for (const [contextWindow, keep] of [[256_000, true], [32_000, false]] as const) {
+  for (const [contextWindow, batches, extension, keep] of [
+    [256_000, 8, false, true], [32_000, 8, false, false],
+    [256_000, 8, true, true], [80_000, 8, true, false], [256_000, 10, false, false],
+  ] as const) {
+    const history = Array.from({ length: batches }, (_, i) => batch(i)).flat();
     const mock = new MockProvider([{text: "done"}]);
     const root = await mkdtemp(path.join(os.tmpdir(), "jys-cache-prefix-"));
     const session = new Session({ workspaceRoot: root, model: "test", logger: new Logger("error"),
       rules: emptyRuleSet(), provider: {id:"deepseek", model:"test", stream:mock.stream.bind(mock)},
       approve:async () => "deny", settings:{maxTurns:1,permissionMode:"default",sandboxMode:"workspace-write"}, contextWindow });
     await session.init();
+    if (extension) session.setExtensionTools([{ ...ReadTool, name: "Documentation", description: "schema ".repeat(2400) }]);
     await session.replaceMessages(history);
     for await (const _ of session.send("finish", new AbortController().signal)) { /* drain */ }
     assert.equal(mock.requests.length, 1);

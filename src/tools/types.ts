@@ -25,15 +25,25 @@ export interface ToolContext {
   logger: Logger;
   /** Nesting depth for sub-agents; 0 at the top level. */
   depth: number;
+  /** Additional restriction for delegated file tools. Never grants access. */
+  withinScope?: (absolute: string) => boolean;
+  dependencyWriteError?: (absolute: string) => string | undefined;
+  repairError?: (absolute: string, text: string) => string | undefined;
+  sharedEdits?: ReturnType<import("../core/sharedEdits.ts").SharedEdits["writer"]>;
+  onWriteConflict?: (file: string, kind: "version" | "sibling") => void;
+  agentAccess?: (input: Record<string, unknown>) => import("../core/toolPool.ts").AgentAccess | undefined;
   /** Stable for an explicitly confirmed retry of an unresolved mutation. */
   operationId?: string;
   /** Built-in atomic edits report the actual committed version before returning. */
   onFileCommit?: (path: string, version: string) => void;
+  /** Local evidence from a successful built-in mutation. Never delivered to the model. */
+  onCommittedText?: (path: string, version: string, text: string) => void;
   /** Injected by the session so tools never depend on the loop directly. */
   runSubagent?: (
     prompt: string,
-    opts: { description?: string; signal?: AbortSignal; type?: string },
-  ) => Promise<string | { summary: string; ok: boolean; reason?: string }>;
+    opts: { description?: string; signal?: AbortSignal; type?: string } & import("../core/delegation.ts").Delegation,
+    budgetSlot?: string,
+  ) => Promise<string | { summary: string; ok: boolean; reason?: string; reused?: boolean; report?: import("../core/delegationReport.ts").DelegationReport }>;
   /** 可用的子 Agent 类型（内置 + 项目文件），用于校验和提示。 */
   agentTypes?: import("../core/agents.ts").AgentType[];
   onProgress?: (chunk: string) => void;

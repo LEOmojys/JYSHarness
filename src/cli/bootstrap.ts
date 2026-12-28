@@ -200,11 +200,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<Runtime> {
   }
 
   const store = new SessionStore(path.join(args.workspace, ".harness", "sessions"));
-  let resumeMessages = undefined;
-  if (args.resume) {
-    const prev = await store.load(args.resume);
-    resumeMessages = prev.messages;
-  }
+  const previous = args.resume ? await store.load(args.resume) : undefined;
 
   const session = new Session({
     workspaceRoot: args.workspace,
@@ -220,7 +216,8 @@ export async function createRuntime(opts: RuntimeOptions): Promise<Runtime> {
     compaction: settings.compaction,
     contextWindow: settings.contextWindows ? undefined : settings.contextWindow,
     sessionId: args.resume,
-    resumeMessages,
+    resumeMessages: previous?.messages,
+    resumeUsage: previous?.usage,
     enableSubagent: settings.enableSubagent !== false && !args.noSubagent,
   });
   // Project plugins: tools / prompt sections / hooks / skills, isolated per plugin.

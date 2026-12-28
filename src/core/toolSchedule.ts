@@ -15,6 +15,7 @@ import { stableKey } from "../util/async.ts";
 import type { CallBatch, PreparedCall } from "../tools/registry.ts";
 import type { Tool } from "../tools/types.ts";
 import type { Message } from "./types.ts";
+import type { HarnessEvent } from "./events.ts";
 
 /** 文件写工具的目标路径；判定不了就返回 null（调用按原串行语义执行）。 */
 export function writeTarget(call: PreparedCall, cwd: string): string | null {
@@ -143,6 +144,26 @@ export function pushMetaNote(
     onState?.(state.messages);
   } catch {
     /* best-effort state mirror */
+  }
+}
+
+/** Mirror a changed history and optionally persist its newest message.
+ * A mirror failure must not suppress the independent persistence attempt. */
+export function* syncHistory(
+  messages: Message[],
+  target: { onState?: (history: Message[]) => void; persist?: (message: Message) => void },
+  append = false,
+): Generator<HarnessEvent> {
+  try {
+    target.onState?.(messages);
+  } catch (err) {
+    yield { type: "notice", level: "warn", text: "onState failed: " + (err instanceof Error ? err.message : String(err)) };
+  }
+  if (!append || !messages.length) return;
+  try {
+    target.persist?.(messages[messages.length - 1]);
+  } catch (err) {
+    yield { type: "notice", level: "warn", text: "persist failed: " + (err instanceof Error ? err.message : String(err)) };
   }
 }
 

@@ -66,7 +66,7 @@ export interface ServerOptions {
   /** Factory for additional sessions (new tab / fork / another workspace). */
   makeSession?: (
     workspaceRoot?: string,
-    resume?: { sessionId: string; resumeMessages: import("../core/types.ts").Message[] },
+    resume?: { sessionId: string; resumeMessages: import("../core/types.ts").Message[]; resumeUsage?: import("../core/types.ts").Usage },
   ) => Promise<Session>;
   logger: Logger;
   host?: string;
@@ -443,7 +443,7 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       // 旁路：子 Agent 的进度在运行中就能到前端，不必等这一轮结束。
       const live = (ev: unknown) => broadcast({ ...(ev as Record<string, unknown>), sessionId });
       for await (const ev of h.session.send(text, controller.signal, images, live)) {
-        broadcast({ ...ev, sessionId });
+        broadcast({ ...ev, sessionId, ...(ev.type === "timing" ? { tps: h.session.cost().tps } : {}) });
         if (ev.type === "tool_end") {
           const meta = (ev.result.metadata ?? {}) as { todos?: unknown; changes?: { path: string; created: boolean; diff: unknown[] }[] };
           if (meta.todos) broadcast({ type: "todos", sessionId, todos: meta.todos });
@@ -591,6 +591,7 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
             const fresh = await opts.makeSession(loaded.meta.workspaceRoot, {
               sessionId: body.id,
               resumeMessages: loaded.messages,
+              resumeUsage: loaded.usage,
             });
             await fresh.init();
             const hosted = await register(fresh);
@@ -734,7 +735,7 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
           broadcast({
             type: "notice",
             sessionId: h.session.sessionId,
-            level: undone ? "info" : "warn",
+            level: undone && !undone.skipped?.length ? "info" : "warn",
             code: undone ? "undo_done" : "undo_none",
             params: undone ? { id: undone.id, count: undone.restored.length, skipped: undone.skipped?.length ?? 0 } : {},
             text: undone
@@ -855,6 +856,8 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
             permissionMode: body.permissionMode === undefined ? undefined : behavior.permissionMode,
             sandboxMode: body.sandboxMode === undefined ? undefined : behavior.sandboxMode,
             maxTurns: body.maxTurns === undefined ? undefined : behavior.maxTurns,
+            maxDelegations: body.maxDelegations === undefined ? undefined : behavior.maxDelegations,
+            taskTokenBudget: body.taskTokenBudget === undefined ? undefined : behavior.taskTokenBudget,
             maxTokens: body.maxTokens === undefined ? undefined : behavior.maxTokens,
             temperature: body.temperature === undefined ? undefined : behavior.temperature,
             fallbackModel: body.fallbackModel === undefined ? undefined : behavior.fallbackModel,

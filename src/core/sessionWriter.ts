@@ -7,8 +7,8 @@
  *      如果此时队列里还排着未写的 append，那条消息会落在快照之后 ——
  *      resume 时先读快照再追加，于是出现重复消息。
  */
-import type { Message } from "./types.ts";
-import type { SessionStore } from "../session/store.ts";
+import type { Message, Usage } from "./types.ts";
+import type { HandoffRecord, SessionStore } from "../session/store.ts";
 import type { Logger } from "../util/log.ts";
 
 export class SessionWriter {
@@ -40,6 +40,18 @@ export class SessionWriter {
         this.report("append", err);
       }
     });
+    return this.chain;
+  }
+
+  handoff(record: HandoffRecord): Promise<void> {
+    this.chain = this.chain.then(() => this.store.appendHandoff(this.sessionId, record))
+      .catch(err => this.report("handoff", err));
+    return this.chain;
+  }
+
+  usage(usage: Usage): Promise<void> {
+    this.chain = this.chain.then(() => this.store.appendUsage(this.sessionId, usage))
+      .catch(err => this.report("usage", err));
     return this.chain;
   }
 

@@ -51,6 +51,8 @@ export interface Message {
   isMeta?: boolean;
   /** Bookkeeping for compaction / resume. */
   id?: string;
+  /** Host-only snapshot on an actual user turn. Never infer this from a model summary. */
+  delegationRules?: { scope?: string[]; constraints?: string[]; acceptance_criteria?: string[] };
 }
 
 export type StopReason =
@@ -67,6 +69,13 @@ export interface Usage {
   cacheReadTokens?: number;
   /** Tokens written into the cache this turn (billed at a premium). */
   cacheCreationTokens?: number;
+}
+
+export function addUsage(total: Usage, usage: Usage) {
+  for (const key of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheCreationTokens"] as const) {
+    const value = usage[key] ?? 0;
+    if (Number.isSafeInteger(value) && value >= 0) total[key] = (total[key] ?? 0) + value;
+  }
 }
 
 export interface AssistantMessage extends Message {

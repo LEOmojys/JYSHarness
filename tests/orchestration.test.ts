@@ -53,6 +53,32 @@ test("orchestration: concurrent tool calls keep independent checkpoints", async 
   assert.equal(existsSync(path.join(root, "b.txt")), false, "b.txt must be rolled back");
 });
 
+test("undo preserves intervening edits and restores exact original bytes on retry", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "jys-undo-"));
+  const store = new CheckpointStore();
+  const original = Buffer.from("c4e3bac30d0a", "hex");
+  const edited = path.join(root, "old.txt"), created = path.join(root, "new.txt");
+  writeFileSync(edited, original);
+  const frame = store.beginCall();
+  await store.track(frame, async () => {
+    for (const file of [edited, created]) {
+      store.record(file, "agent");
+      writeFileSync(file, "agent");
+    }
+  });
+  store.commitCall(frame);
+  for (const file of [edited, created]) writeFileSync(file, "human");
+  assert.equal(store.undoLast()?.skipped?.length, 2);
+  for (const file of [edited, created]) {
+    assert.equal(readFileSync(file, "utf8"), "human");
+    writeFileSync(file, "agent");
+  }
+  assert.equal(store.undoLast()?.restored.length, 2);
+  assert.deepEqual(readFileSync(edited), original);
+  assert.equal(existsSync(created), false);
+  assert.equal(store.depth(), 0);
+});
+
 test("checkpoint undo retains failed files after a partial restore", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "jys-ckpt-partial-"));
   const good = path.join(root, "good.txt");
@@ -126,6 +152,9 @@ test("orchestration: two sub-agents run concurrently and both report back", asyn
   // 两个子 Agent 各自独立：父转录里出现两条摘要，而不是一条
   const flat = JSON.stringify(session.messages);
   assert.equal((flat.match(/<subagent_result/g) ?? []).length, 2);
+  const saved = await session.store.load(session.sessionId);
+  assert.equal(saved.usage.inputTokens, 4 * 1200);
+  assert.equal(saved.usage.outputTokens, session.stats.outputTokens);
 });
 
 test("orchestration: a sub-agent's todo list does not overwrite the parent's", async () => {

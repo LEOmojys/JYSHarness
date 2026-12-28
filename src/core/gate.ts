@@ -32,6 +32,10 @@ export async function gateCall(
     const content = call.errorResult?.content ?? "<tool_use_error>" + call.validationError + "</tool_use_error>";
     return { type: "tool_result", tool_use_id: request.id, content, is_error: true };
   }
+  if (params.prerequisitesCurrent?.() === false) {
+    return { type: "tool_result", tool_use_id: request.id, is_error: true,
+      content: "Prerequisite changed. Tool not started. Redelegate after rechecking the prerequisite." };
+  }
   const tool = call.tool!;
 
   // Layer 3: PreToolUse hooks.
@@ -42,7 +46,7 @@ export async function gateCall(
       sessionId: params.sessionId,
       cwd: params.toolContext.cwd,
       toolName: request.name,
-      toolInput: request.input,
+      toolInput: request.name === "Agent" ? structuredClone(request.input) : request.input,
     },
     { cwd: params.toolContext.cwd, logger: params.logger, signal: params.signal },
   );
@@ -65,6 +69,13 @@ export async function gateCall(
   }
   if (pre.updatedInput) {
     const next = { ...request.input, ...pre.updatedInput };
+    if (request.name === "Agent" && (["scope", "type", "constraints", "acceptance_criteria", "fresh"].some(
+      key => request.input[key] !== undefined && JSON.stringify(request.input[key]) !== JSON.stringify(next[key])) ||
+      ["task_id", "after", "watch", "recover"].some(key => JSON.stringify(request.input[key]) !== JSON.stringify(next[key])))) {
+      audit("deny", "hook_deny");
+      return { type: "tool_result", tool_use_id: request.id, is_error: true,
+        content: "PreToolUse cannot replace an existing delegation boundary or acceptance criteria." };
+    }
     // hook 改完参数必须重新过一遍 schema/validate。prepareCall 校验的是**原始**输入，
     // 之后没有第二道关，于是 hook 能把 `{file_path: ["a"]}` / `{command: {}}` 这类
     // 非法值直接送进工具，表现成 "Tool threw an error" 而不是可纠正的 tool_use_error。
@@ -84,6 +95,11 @@ export async function gateCall(
   }
 
   const cwd = params.toolContext.cwd;
+  if (request.name === "Bash" && params.handoff?.allowsCommand(request.input) === false) {
+    audit("deny", "tool_check_deny");
+    return { type: "tool_result", tool_use_id: request.id, is_error: true,
+      content: "Recovery only permits one foreground rerun of the original failed test after a new repair." };
+  }
   if (request.name === "Bash" && request.input.depends_on === undefined && typeof request.input.command === "string") {
     const prior = params.operations?.commandDependencies(cwd, request.input.command);
     if (prior) request.input = { ...request.input, depends_on: prior };
@@ -128,7 +144,7 @@ export async function gateCall(
   // A decision may wait on a user, another tool in this batch or both.
   call.checkApproval = () => {
     try {
-      if (!unchanged()) return false;
+      if (!unchanged() || params.prerequisitesCurrent?.() === false) return false;
       const now = evaluate();
       return now.behavior !== "deny" && now.behavior === initial.behavior &&
         now.reason === initial.reason && now.message === initial.message &&

@@ -75,6 +75,8 @@ export interface SessionCostStats {
   cacheCreationTokens?: number;
   /** 模型耗时（毫秒），用于算输出速度。 */
   modelMs?: number;
+  /** Output covered by modelMs, excluding earlier turns and separate child/summary requests. */
+  timedOutputTokens?: number;
 }
 
 export interface SessionCostView extends CostBreakdown {
@@ -105,7 +107,7 @@ export function sessionCost(model: string, stats: SessionCostStats): SessionCost
     cacheCreationTokens: usage.cacheCreationTokens ?? 0,
     cacheHitRate: cacheHitRate(usage),
     // 输出速度：输出 token ÷ 模型耗时（不含工具等待）
-    tps: (stats.modelMs ?? 0) > 0 ? Math.round(stats.outputTokens / ((stats.modelMs as number) / 1000)) : 0,
+    tps: stats.modelMs ? Math.round((stats.timedOutputTokens ?? stats.outputTokens) / (stats.modelMs / 1000)) : 0,
   };
 }
 

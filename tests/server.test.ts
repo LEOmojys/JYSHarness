@@ -756,45 +756,15 @@ test("server: sessions from another workspace can be opened and deleted", async 
 
 test("server: new, fork and delete sessions", async () => {
   const root = await tempWorkspace();
-  const mk = () =>
-    new Session({
-      workspaceRoot: root,
-      settings: { permissionMode: "default", sandboxMode: "workspace-write", maxTurns: 8 },
-      rules: emptyRuleSet(),
-      provider: new MockProvider([{ text: "second", stopReason: "end_turn" }]),
-      model: "mock-1",
-      logger,
-      approve: async () => "allow",
-    });
-
-  const session = new Session({
-    workspaceRoot: root,
-    settings: { permissionMode: "default", sandboxMode: "workspace-write", maxTurns: 8 },
-    rules: emptyRuleSet(),
-    provider: new MockProvider([{ text: "first", stopReason: "end_turn" }]),
-    model: "mock-1",
-    logger,
-    approve: async () => "allow",
-  });
-  await session.init();
-
-  const server = await startServer({
-    session,
-    makeSession: async () => mk(),
-    logger,
-    port: 0,
-    providerId: "mock",
-    autoApprove: true,
-  });
-
+  const h = await boot(root, [{ text: "first" }], true);
   try {
-    const base = server.url;
+    const base = h.server.url;
     await fetch(base + "api/message", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ text: "hello" }),
     });
-    await new Promise((r) => setTimeout(r, 300));
+    await waitFor(h.events, e => e.type === "turn_end" && e.sessionId === h.session.sessionId, "first turn");
     const s1 = await (await fetch(base + "api/state")).json();
     assert.equal(s1.messages.length > 0, true);
 
@@ -840,7 +810,7 @@ test("server: new, fork and delete sessions", async () => {
     assert.equal(back.sessionId, s1.sessionId);
     assert.equal(back.messages.length > 0, true);
   } finally {
-    await server.close();
+    await h.stop();
   }
 });
 

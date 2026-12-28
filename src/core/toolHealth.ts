@@ -19,8 +19,8 @@ export class ToolHealth {
   private state = new Map<string, BreakerState>();
 
   /** 返回 null 表示放行；返回字符串表示短路的原因。 */
-  check(name: string, now = Date.now()): string | null {
-    const entry = this.state.get(name);
+  check(name: string, now = Date.now(), key = name): string | null {
+    const entry = this.state.get(key);
     if (!entry || entry.openUntil === 0) return null;
     if (now < entry.openUntil) {
       const seconds = Math.ceil((entry.openUntil - now) / 1000);
@@ -34,14 +34,14 @@ export class ToolHealth {
       );
     }
     // 冷却结束：放行并清零，给它重新证明自己的机会
-    this.state.set(name, { fails: 0, openUntil: 0 });
+    this.state.delete(key);
     return null;
   }
 
   record(name: string, isError: boolean, now = Date.now()): void {
     const entry = this.state.get(name) ?? { fails: 0, openUntil: 0 };
     if (!isError) {
-      this.state.set(name, { fails: 0, openUntil: 0 });
+      this.state.delete(name);
       return;
     }
     const fails = entry.fails + 1;

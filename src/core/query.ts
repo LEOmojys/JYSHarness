@@ -10,11 +10,14 @@
  *   4. execute tools (parallel read batches, serial write batches)
  *   5. stop hooks, then either continue or terminate
  */
-import { pushMetaNote, timingEvent } from "./toolSchedule.ts";
+import { pushMetaNote, syncHistory, timingEvent } from "./toolSchedule.ts";
 import { backgroundUpdates, executeToolBatch, type ToolExecutionState } from "./toolExecution.ts";
 import { ToolOperations } from "./toolOperations.ts";
+import { TaskBudgetExceeded, type TaskBudget } from "./taskBudget.ts";
+import type { TaskBoard, WatchedFiles } from "./taskBoard.ts";
+import type { InferredInputs } from "./inferredInputs.ts";
 import type { AssistantMessage, Message, ToolUseBlock, Usage } from "./types.ts";
-import { toolResultMessage } from "./types.ts";
+import { getText, toolResultMessage } from "./types.ts";
 import type { TaskApprovals } from "../permissions/approvals.ts";
 import { estimatorFor, estimateMessagesTokens, estimateToolTokens, extendedBudget, type MeasuredPrefix, type TokenCalibrator } from "../util/tokens.ts";
 import { outputBudget, outputCap, windowFor } from "../context/limits.ts";
@@ -38,9 +41,6 @@ import type { DecisionContext, PermissionDecision } from "../permissions/engine.
 import { runHooks, type HookDefinition, type HookEvent } from "../hooks/hooks.ts";
 import type { Logger } from "../util/log.ts";
 
-// 契约定义在 events.ts；这里既要 re-export，也要把它们带进本文件的作用域。
-// 之前只 re-export，导致本文件里 HarnessEvent/TerminalReason 其实是"未定义标识符"，
-// 只在类型位置出现才没炸 —— 类型检查一眼就指出来了。
 import type { ApprovalOutcome, HarnessEvent, TerminalReason } from "./events.ts";
 export type { ApprovalOutcome, HarnessEvent, TerminalReason } from "./events.ts";
 
@@ -60,6 +60,14 @@ export interface QueryParams {
   /** Child queries share their parent session's turn in the tool queue. */
   toolOwner?: string;
   operations?: ToolOperations;
+  taskBudget?: TaskBudget;
+  budgetSlot?: string;
+  progress?: import("./agentProgress.ts").AgentProgress;
+  handoff?: import("./taskHandoff.ts").TaskHandoff;
+  taskBoard?: TaskBoard;
+  watched?: WatchedFiles;
+  inferred?: InferredInputs;
+  prerequisitesCurrent?: () => boolean;
   maxTurns: number;
   maxTokens: number;
   temperature?: number;
@@ -214,10 +222,11 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
     // Keep the existing projection and hard overflow recovery under pressure.
     if (activeProvider.id !== "deepseek") return attach(projectModelHistory(messages));
     const view = projectedOnce ? messages.map(m => frozen.get(m) ?? m) : messages;
-    // At the start of a query, shrink a long restored history before sending it.
-    // During the tool loop the provider has already cached this prefix. Keep
-    // appending until the soft limit actually requires reclaiming space.
-    const trigger = state.turnCount === 1 ? Math.min(compactionCfg.targetTokens, DEFAULT_COMPACTION.targetTokens) : compactionCfg.softLimit;
+    // The restored-history cap counts messages. Window pressure always counts
+    // the full request, including the system prompt and tool schemas.
+    const trigger = state.turnCount === 1
+      ? Math.min(compactionCfg.targetTokens, overheadTokens + DEFAULT_COMPACTION.targetTokens)
+      : compactionCfg.softLimit;
     const pending = attach(view);
     const raw = budget(pending);
     if ((extendedBudget(previous, pending, raw, calibrator?.factor() ?? 1) ?? raw) >= trigger || state.lastInputTokens >= trigger) {
@@ -233,11 +242,23 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
   };
 
   const summaryUsage: Usage[] = [];
+  const ledger = params.taskBudget;
+  const child = params.toolContext.depth > 0 ? params.budgetSlot ?? true : false;
+  const reviews = params.taskBoard?.reviews;
+  const required = () => reviews?.required(params.toolContext.workspaceRoot);
+  const checkStop = () => runHooks(
+    params.hooks?.Stop,
+    { event: "Stop", sessionId: params.sessionId, cwd: params.toolContext.cwd, toolResult: "" },
+    { cwd: params.toolContext.cwd, logger: params.logger, signal: params.signal },
+  );
+  let budgetWarning = false;
+  let summaryBlocked: TaskBudgetExceeded | undefined;
   let incomplete = false;
   const summarize = (messages: Message[]) => {
     incomplete = false;
     if (params.signal.aborted || params.approvals?.current() === false) return null;
-    return summarizeTranscript(activeProvider, activeModel, messages, {
+    const metered = ledger?.summaryProvider(activeProvider, estimate, child, err => { summaryBlocked = err; }) ?? activeProvider;
+    return summarizeTranscript(metered, activeModel, messages, {
       contextWindow: activeWindow,
       maxTokens: Math.min(2048, outputCap(activeProvider, activeModel)),
       signal: params.signal,
@@ -270,6 +291,10 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
   }
 
   nextTurn: while (true) {
+    if (params.prerequisitesCurrent?.() === false) {
+      yield { type: "done", reason: "aborted", turns: state.turnCount, error: "Prerequisite changed." };
+      return "aborted";
+    }
     if (params.approvals?.current() === false) {
       yield { type: "notice", level: "warn", text: "权限或临时授权已更新，本次任务停止。请按新设置重新发送。" };
       yield { type: "done", reason: "aborted", turns: state.turnCount };
@@ -281,11 +306,26 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
     }
     if (!switching) {
       if (state.turnCount >= params.maxTurns) {
+        const risk = required();
+        if (risk) {
+          yield { type: "done", reason: "review_required", turns: state.turnCount, error: risk };
+          return "review_required";
+        }
         yield { type: "done", reason: "blocking_limit", turns: state.turnCount };
         return "blocking_limit";
       }
       state.turnCount++;
       yield { type: "turn_start", turn: state.turnCount };
+      const changes = params.watched?.notice() || params.taskBoard?.warnings();
+      if (changes) pushMetaNote(state, params.onState, changes);
+      const advisory = params.inferred?.notice() || params.taskBoard?.reviews.notice(params.toolContext.workspaceRoot);
+      if (advisory) pushMetaNote(state, params.onState, advisory);
+      const risk = reviews?.gate.prompt(required() ?? "");
+      if (risk) pushMetaNote(state, params.onState, risk);
+      if (ledger && (child || ledger.strict) && !budgetWarning && ledger.available(child) <= ledger.limit * 0.2) {
+        budgetWarning = true;
+        pushMetaNote(state, params.onState, "Shared token budget low. Finish with available evidence. Do not delegate further.");
+      }
 
       const update = backgroundUpdates(params);
       if (update) pushMetaNote(state, params.onState, update);
@@ -412,18 +452,18 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
         ? await summarize(source.map(m => originals.get(m) ?? m))
         : null;
       originals.clear();
-      for (const usage of summaryUsage.splice(0)) yield recordUsage(state, usage);
+      for (const usage of summaryUsage.splice(0)) yield recordUsage(state, usage, "summary");
+      if (summaryBlocked) {
+        yield { type: "done", reason: "blocking_limit", turns: state.turnCount, error: summaryBlocked.message };
+        return "blocking_limit";
+      }
       if (params.signal.aborted || params.approvals?.current() === false) {
         yield { type: "done", reason: "aborted", turns: state.turnCount };
         return "aborted";
       }
       if (summary && contextTokens([summary]) < contextTokens(source)) {
         state.messages = applySummary(split, summary);
-        try {
-          params.onState?.(state.messages);
-        } catch (err) {
-          yield { type: "notice", level: "warn", text: "onState failed: " + (err instanceof Error ? err.message : String(err)) };
-        }
+        yield* syncHistory(state.messages, params);
         yield {
           type: "compaction",
           applied: ["summarize(" + source.length + " msgs)"],
@@ -445,11 +485,7 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
         }
         if (fallback.dropped > 0) {
           state.messages = fallback.messages;
-          try {
-            params.onState?.(state.messages);
-          } catch (err) {
-            yield { type: "notice", level: "warn", text: "onState failed: " + (err instanceof Error ? err.message : String(err)) };
-          }
+          yield* syncHistory(state.messages, params);
           yield {
             type: "compaction",
             applied: ["snip(" + fallback.dropped + ")"],
@@ -491,9 +527,11 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
           signal: params.signal,
         };
         let assembled: AssistantMessage | null = null;
+        const holdText = reviews?.gate.active;
         const streamStart = Date.now();
         let firstTokenAt = 0;
-        for await (const ev of activeProvider.stream(request)) {
+        const stream = ledger ? ledger.stream(activeProvider, request, input, child) : activeProvider.stream(request);
+        for await (const ev of stream) {
           if (ev.type === "thinking_delta") {
             // 推理流只透传给 UI；不进 transcript、不算 TTFT（它不是"答案的开始"）
             yield { type: "thinking_delta", text: ev.text };
@@ -503,7 +541,7 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
               state.ttftTotal += firstTokenAt - streamStart;
               state.ttftCount++;
             }
-            yield { type: "text_delta", text: ev.text };
+            if (!holdText) yield { type: "text_delta", text: ev.text };
           } else {
             assembled = ev.message;
             usage = ev.message.usage;
@@ -511,28 +549,22 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
         }
         state.modelMs += Date.now() - streamStart;
         if (!assembled) throw new PE("model_error", "provider returned no message");
-        // 0 个内容块的回复不是"答完了"，而是"什么都没答"：
-        // 以前它会被当成 end_turn 直接以 completed 结束，用户看到一片空白。
-        //
-        // 但要先区分一种**不是空响应**的情况：推理模型（deepseek-flash 这类）会先写
-        // reasoning_content，输出预算被推理吃光时 content 就是空的、finish_reason=length。
-        // 这种情况该走下面的 max_tokens 升级路径，而不是当成"空回复"重试两次后报错。
+        // 推理耗尽输出预算时走 max_tokens 升级路径。其余空响应先计费再重试。
         const burnedByReasoning =
           assembled.stopReason === "max_tokens" && assembled.content.length === 0;
         if (assembled.content.length === 0 && !burnedByReasoning) {
+          if (usage) yield recordUsage(state, usage, "discarded");
+          yield timingEvent(state);
           if (state.emptyResponses < 2) {
             state.emptyResponses++;
             yield {
               type: "notice",
               level: "warn",
-              text:
-                "provider returned an empty message; retrying (" +
-                state.emptyResponses +
-                "/2) —— 若该模型是推理型（deepseek-flash 等），通常是输出预算被推理吃光，请提高 maxTokens",
+              text: "provider returned an empty message; retrying (" + state.emptyResponses + "/2)",
             };
             continue;
           }
-          throw new PE("model_error", "provider returned an empty message twice");
+          throw new PE("model_error", "provider returned an empty message after two retries");
         }
         if (burnedByReasoning) {
           yield {
@@ -544,6 +576,11 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
         assistant = assembled;
         break;
       } catch (err) {
+        if (err instanceof TaskBudgetExceeded) {
+          yield { type: "notice", level: "warn", text: err.message };
+          yield { type: "done", reason: "blocking_limit", turns: state.turnCount, error: err.message };
+          return "blocking_limit";
+        }
         const raw = err instanceof Error ? err.message : String(err);
         // fetch 层的网络抖动不是 ProviderError：ECONNRESET / ETIMEDOUT / "fetch failed"
         // 这类错误重试就好，以前它们被归成 model_error 直接终止整轮。
@@ -599,7 +636,11 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
             const summary = split.older.length
               ? await summarize(split.older)
               : null;
-            for (const usage of summaryUsage.splice(0)) yield recordUsage(state, usage);
+            for (const usage of summaryUsage.splice(0)) yield recordUsage(state, usage, "summary");
+            if (summaryBlocked) {
+              yield { type: "done", reason: "blocking_limit", turns: state.turnCount, error: summaryBlocked.message };
+              return "blocking_limit";
+            }
             if (params.signal.aborted || params.approvals?.current() === false) {
               yield { type: "done", reason: "aborted", turns: state.turnCount };
               return "aborted";
@@ -623,12 +664,7 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
               if (retryView[i] !== view[i]) overflowView.set(state.messages[i], retryView[i]);
             }
             state.hasAttemptedReactiveCompact = true;
-            try {
-              params.onState?.(state.messages);
-            } catch (err) {
-              // 状态镜像失败不该让整轮对话炸掉
-              yield { type: "notice", level: "warn", text: "onState failed: " + (err instanceof Error ? err.message : String(err)) };
-            }
+            yield* syncHistory(state.messages, params);
             yield {
               type: "compaction",
               applied: ["reactive_compact"],
@@ -666,23 +702,22 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
     const toolUses = assistant.content.filter((b): b is ToolUseBlock => b.type === "tool_use");
     if (toolUses.some(call => typeof call.id !== "string" || !call.id.trim()) ||
         new Set(toolUses.map(call => call.id)).size !== toolUses.length) {
+      if (usage) yield recordUsage(state, usage, "discarded");
+      yield timingEvent(state);
       yield { type: "done", reason: "model_error", turns: state.turnCount,
         error: "Invalid or duplicate tool call IDs in one response. No tools were executed for this response." };
       return "model_error";
     }
+    // A Stop hook can change a tracked input. Wait for it before publishing
+    // or persisting the model's final answer, and never run it twice.
+    const checkedStop = reviews?.gate.active && !toolUses.length && assistant.stopReason !== "max_tokens"
+      ? await checkStop() : undefined;
+    if (checkedStop && required()) {
+      assistant = { ...assistant, content: [{ type: "text", text: "依赖发生变化，当前结果尚未通过复核。" }] };
+    }
+    if (reviews?.gate.active && getText(assistant.content)) yield { type: "text_delta", text: getText(assistant.content) };
     state.messages = [...state.messages, assistant];
-    try {
-      params.onState?.(state.messages);
-    } catch (err) {
-      // 状态镜像失败不该让整轮对话炸掉
-      yield { type: "notice", level: "warn", text: "onState failed: " + (err instanceof Error ? err.message : String(err)) };
-    }
-    try {
-      params.persist?.(assistant);
-    } catch (err) {
-      // 落盘失败：提示用户，但不要丢掉这一轮已经产出的内容
-      yield { type: "notice", level: "warn", text: "persist failed: " + (err instanceof Error ? err.message : String(err)) };
-    }
+    yield* syncHistory(state.messages, params, true);
     yield { type: "assistant_message", message: assistant };
 
     previous = undefined;
@@ -753,11 +788,7 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
     // ---------- 4. tool execution ----------
     if (toolUses.length === 0) {
       // ---------- 5. stop hooks ----------
-      const stopHook = await runHooks(
-        params.hooks?.Stop,
-        { event: "Stop", sessionId: params.sessionId, cwd: params.toolContext.cwd, toolResult: "" },
-        { cwd: params.toolContext.cwd, logger: params.logger, signal: params.signal },
-      );
+      const stopHook = checkedStop ?? await checkStop();
       if (stopHook.decision === "deny") {
         state.stopHookDenials++;
         if (state.stopHookDenials >= MAX_STOP_HOOK_DENIALS) {
@@ -789,6 +820,24 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
         ];
         continue;
       }
+      // A dependency may have changed while the model was streaming its final answer.
+      const changes = params.watched?.notice() || params.taskBoard?.warnings();
+      if (changes) {
+        pushMetaNote(state, params.onState, changes);
+        continue;
+      }
+      // A weak observation alone never forces another billable request.
+      const late = params.taskBoard?.reviews.notice(params.toolContext.workspaceRoot);
+      if (late) yield { type: "notice", level: "warn", text: late };
+      const risk = required();
+      if (risk) {
+        if (state.turnCount < params.maxTurns && reviews?.gate.retry()) {
+          yield { type: "notice", level: "warn", text: "缺少依赖复核证据，将再尝试一次。" };
+          continue;
+        }
+        yield { type: "done", reason: "review_required", turns: state.turnCount, error: risk };
+        return "review_required";
+      }
       yield { type: "done", reason: "completed", turns: state.turnCount };
       return "completed";
     }
@@ -797,30 +846,25 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
     state.readOnlyStreak = wroteSomething ? 0 : state.readOnlyStreak + 1;
     state.steps += results.length;
     state.messages = [...state.messages, toolResultMessage(results)];
-    try {
-      params.onState?.(state.messages);
-    } catch (err) {
-      // 状态镜像失败不该让整轮对话炸掉
-      yield { type: "notice", level: "warn", text: "onState failed: " + (err instanceof Error ? err.message : String(err)) };
-    }
-    try {
-      params.persist?.(toolResultMessage(results));
-    } catch (err) {
-      // 落盘失败：提示用户，但不要丢掉这一轮已经产出的内容
-      yield { type: "notice", level: "warn", text: "persist failed: " + (err instanceof Error ? err.message : String(err)) };
-    }
+    yield* syncHistory(state.messages, params, true);
     yield timingEvent(state);
+    const progress = params.progress?.finishRound(Boolean(child));
+    if (progress?.stop && !params.signal.aborted && params.approvals?.current() !== false) {
+      yield { type: "done", reason: "stalled", turns: state.turnCount, error: progress.note };
+      return "stalled";
+    }
+    if (progress) pushMetaNote(state, params.onState, progress.note);
     // Continue site: normal next turn.
   }
 }
 
-function recordUsage(state: LoopState, usage: Usage): HarnessEvent {
+function recordUsage(state: LoopState, usage: Usage, source?: "summary" | "discarded"): HarnessEvent {
   state.totalInput += usage.inputTokens;
   state.totalOutput += usage.outputTokens;
   state.totalCacheRead += usage.cacheReadTokens ?? 0;
   state.totalCacheCreation += usage.cacheCreationTokens ?? 0;
   return {
-    type: "usage", usage, totalInput: state.totalInput, totalOutput: state.totalOutput,
+    type: "usage", usage, ...(source ? { source } : {}), totalInput: state.totalInput, totalOutput: state.totalOutput,
     cacheRead: state.totalCacheRead, cacheCreation: state.totalCacheCreation,
   };
 }

@@ -9,6 +9,8 @@ import { Session } from "../src/core/session.ts";
 import { MockProvider } from "../src/providers/mock.ts";
 import { emptyRuleSet } from "../src/permissions/rules.ts";
 import { Logger } from "../src/util/log.ts";
+import { createServer } from "node:http";
+import { OpenAIProvider } from "../src/providers/openai.ts";
 
 const logger = new Logger("error");
 
@@ -123,6 +125,71 @@ test("resume: torn and corrupt lines are skipped, valid history survives", async
   lines.splice(1, 0, "}{ not json");
   writeFileSync(file, lines.join(NL), "utf8");
   assert.equal((await store.load(id)).messages.length, 1, "a corrupt middle line is skipped");
+});
+
+test("resume: isolate a torn last record and preserve valid JSON without a newline", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "jys-tail-"));
+  const store = new SessionStore(root);
+  await store.create(metaFor("tail", root));
+  const file = path.join(root, "tail.jsonl");
+  const user = (text: string) => ({ role: "user" as const, content: [{ type: "text" as const, text }] });
+  appendFileSync(file, JSON.stringify({ type: "message", message: user("valid") }));
+  await store.append("tail", user("next"));
+  appendFileSync(file, '{"type":"mess');
+  await store.append("tail", user("recovered"));
+  assert.deepEqual((await store.load("tail")).messages.map(m => textOf(m)), ["valid", "next", "recovered"]);
+  appendFileSync(file, '{"type":"comp');
+  await store.appendCompact("tail", [], 0);
+  assert.deepEqual((await store.load("tail")).messages, []);
+});
+
+test("resume: SSE retry, cache usage, compaction and clearing keep the same totals on disk", async t => {
+  let requests = 0;
+  const server = createServer((req, res) => {
+    req.resume();
+    const delta = ++requests < 3 ? {} : { content: "ok" };
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const usage = { prompt_tokens: 120, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 20 } };
+    res.end("data: " + JSON.stringify({ choices: [{ delta, finish_reason: "stop" }], usage }) + "\n\ndata: [DONE]\n\n");
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  const provider = new OpenAIProvider({ apiKey: "fixture", baseUrl: "http://127.0.0.1:" + addr.port, model: "test" });
+  const root = mkdtempSync(path.join(os.tmpdir(), "jys-meter-"));
+  const { session, store } = makeSession(root, [], { provider });
+  await session.init();
+  await drain(session.send("retry", AbortSignal.timeout(15000)));
+  assert.equal(requests, 3);
+  const totals = (s: Session) => [s.stats.inputTokens, s.stats.outputTokens, s.stats.cacheReadTokens];
+  assert.deepEqual(totals(session), [300, 30, 60]);
+  await store.appendCompact(session.sessionId, [session.messages[0]], 100);
+  const resumed = makeSession(root, [{ text: "ok", delayMs: 25 }], { sessionId: session.sessionId }).session;
+  await resumed.init();
+  assert.deepEqual(totals(resumed), totals(session));
+  await drain(resumed.send("more", AbortSignal.timeout(5000)));
+  assert.equal(resumed.cost().tps, Math.round(90000 / resumed.stats.modelMs!));
+  resumed.clear();
+  await resumed.flushPersist();
+  assert.deepEqual(totals(resumed), [0, 0, 0]);
+  assert.equal((await store.load(session.sessionId)).usage.inputTokens, 0);
+});
+
+test("send reserves the session before the first await and releases after generator return", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "jys-overlap-"));
+  const { session, store } = makeSession(root, [{ text: "A" }, { text: "C" }]);
+  await session.init();
+  const signal = AbortSignal.timeout(5000);
+  const first = session.send("first", signal);
+  const pending = first.next();
+  await assert.rejects(session.send("rejected", signal).next(), /already running/);
+  await pending;
+  await first.return();
+  await drain(session.send("next", signal));
+  const { messages } = await store.load(session.sessionId);
+  assert.deepEqual(messages.map(m => textOf(m)), session.messages.map(m => textOf(m)));
+  assert.ok(!messages.some(m => textOf(m) === "rejected"));
 });
 
 test("resume: a failing disk does not kill the turn", async () => {
