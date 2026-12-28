@@ -9,6 +9,7 @@ import { createWorktree, ensureExcludedOnce, listWorktrees, mainRepositoryRoot, 
 import { currentBranch, mergeBranches, mergeBranchesAsync, mergeRevision, preflightAll } from "../core/worktreeMerge.ts";
 import { conflictedFiles, linkDependencies, rebaseWorktree, runVerify, verifyBranches, withMergeQueue, withRepoLock } from "../core/worktreeOps.ts";
 import { runMergeQueue } from "../core/mergeQueue.ts";
+import { contractCheck } from "../core/mergeContracts.ts";
 import { SessionStore } from "../session/store.ts";
 import { branchRequirements, setBranchRequirements, validatedRequirements } from "../core/worktreeRequirements.ts";
 
@@ -33,6 +34,7 @@ function usage(): string {
     '  --auto-behavior   根据两边原始需求和三方源码生成、校准并执行验收用例',
     '  --repair-attempts <0-3>   断言失败后最多修复几轮，自动用例默认 2，手工用例默认 0',
     '  --merge-queue   在独立工作树中验证固定提交链，通过后一次快进，需要 --verify',
+    '  --contract-check auto|strict|warn   JS/TS 跨分支接口检查，默认 auto，strict 也阻止警告，warn 仅提示',
     '  --jobs <1-3>   队列中同时验证的候选数，默认 1',
     '  --precheck "命令"   队列每个累积候选先做快速检查，通过后再启动完整测试和下一候选',
     '  --review-cache <checks|exact>   复用校准草案，exact 还复用完整输入一致的审查答复',
@@ -49,6 +51,7 @@ function parseWorktreeArgs(argv: string[]) {
     "review-file": { type: "string", multiple: true }, clear: { type: "boolean" },
     behavior: { type: "string" }, "auto-behavior": { type: "boolean" }, "repair-attempts": { type: "string" },
     "confirm-resolution": { type: "boolean" },
+    "contract-check": { type: "string" },
     "merge-queue": { type: "boolean" }, jobs: { type: "string" }, precheck: { type: "string" }, "review-cache": { type: "string" },
     "no-ff": { type: "boolean" }, "force-merge": { type: "boolean" }, "resolve-with-agent": { type: "boolean" },
   } });
@@ -93,6 +96,11 @@ export async function runWorktree(argv: string[], workspace: string): Promise<nu
   const action = parsed.positionals[0];
   const run = () => executeWorktree(repoRoot, workspace, parsed);
   const { values: flags } = parsed;
+  if (flags["contract-check"] !== undefined && (!["preflight", "merge"].includes(action) ||
+      !["auto", "strict", "warn"].includes(flags["contract-check"]))) {
+    console.error("--contract-check 仅用于 preflight 或 merge，取值 auto、strict 或 warn");
+    return 2;
+  }
   if (flags.precheck !== undefined && (!flags["merge-queue"] || !flags.precheck.trim())) {
     console.error("--precheck 需要 --merge-queue 和非空命令");
     return 2;
@@ -212,14 +220,15 @@ async function executeWorktree(repoRoot: string, workspace: string, parsed: Retu
     if (!into) { console.error("无法确定目标分支，请用 --into 指定"); return 2; }
 
     const revisions = new Map<string, string>();
-    if (action === "merge") {
-      for (const ref of [into, ...branches]) {
-        const revision = mergeRevision(repoRoot, ref);
-        if (!revision) { console.error("预检失败，无法解析分支：" + ref); return 1; }
-        revisions.set(ref, revision);
-      }
+    for (const ref of [into, ...branches]) {
+      const revision = mergeRevision(repoRoot, ref);
+      if (!revision) { console.error("预检失败，无法解析分支：" + ref); return 1; }
+      revisions.set(ref, revision);
     }
-    const plan = preflightAll(repoRoot, into, branches);
+    const mode = flags["contract-check"];
+    const inspect = contractCheck(repoRoot, mode === "strict" || mode === "warn" ? mode : "auto");
+    // Queue checks the real detached candidate, including steps after a textual conflict.
+    const plan = preflightAll(repoRoot, into, branches, flags["merge-queue"] ? undefined : inspect, revisions);
     console.log("合并计划（目标 " + into + "）：");
     for (const p of plan) {
       if (p.error) { console.error("预检失败：" + p.branch + " — " + p.error); return 1; }
@@ -271,7 +280,7 @@ async function executeWorktree(repoRoot: string, workspace: string, parsed: Retu
     if (flags["merge-queue"]) {
       await ensureExcludedOnce(repoRoot);
       await runMergeQueue(repoRoot, {
-        into, branches, revisions, verify: verifyCmd!, precheck: flags.precheck?.trim(), jobs: Number(flags.jobs ?? 1),
+        into, branches, revisions, inspect, verify: verifyCmd!, precheck: flags.precheck?.trim(), jobs: Number(flags.jobs ?? 1),
         noFf: flags["no-ff"], force: flags["force-merge"], resolve: useAgent ? resolve : undefined,
         validateInputs() {
           if (JSON.stringify([...readCriteria()]) !== JSON.stringify([...criteria])) throw new Error("分支验收要求已变化");
@@ -307,6 +316,7 @@ async function executeWorktree(repoRoot: string, workspace: string, parsed: Retu
     const res = useAgent
       ? await mergeBranchesAsync(repoRoot, {
           ...options,
+          inspect,
           resolver: ({ branch }) => resolve(repoRoot, branch),
         })
       : mergeBranches(repoRoot, options);

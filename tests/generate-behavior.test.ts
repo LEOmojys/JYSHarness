@@ -44,7 +44,7 @@ test("invalid cases are repaired once against the parents only, never using a ca
   assert.equal(tool.requests.length, 1);
 });
 
-test("generation refuses unsupported files, missing sides, arbitrary policies, constant answers and ambiguous triples", async () => {
+test("generation refuses unsupported files, missing sides, arbitrary policies and constant answers", async () => {
   const empty = new MockProvider([]);
   for (const file of [
     { ...versions, path: "other.py" },
@@ -60,12 +60,18 @@ test("generation refuses unsupported files, missing sides, arbitrary policies, c
     { ...valid, checks: checks.slice(1) },
     { ...valid, checks: checks.map((c) => ({ ...c, run: "return 'always'" })) },
     { ...valid, checks: checks.filter((c) => c.name !== "19") },
-    { ...valid, checks: [...checks, { name: "both", run: "return JSON.stringify([subject(-2),subject(150)])" }] },
   ]) {
     const model = new MockProvider([answer(invalid), answer(invalid), answer(valid)]);
     await assert.rejects(generateBehavior(model, [versions]), /三方校验/);
     assert.equal(model.requests.length, 2);
   }
+});
+
+test("ambiguous observations without requirements stop immediately instead of disappearing on draft retry", async () => {
+  const mixed = { ...valid, checks: [...checks, { name: "both", run: "return JSON.stringify([subject(-2),subject(150)])" }] };
+  const model = new MockProvider([answer(mixed), answer(valid)]);
+  await assert.rejects(generateBehavior(model, [versions]), /三方校验.*缺少原始需求/);
+  assert.equal(model.requests.length, 1);
 });
 
 test("generated constructor option checks include a default control against constant overrides", async () => {

@@ -12,6 +12,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
+import type { ContractCheck } from "./mergeContracts.ts";
 
 const git = (cwd: string, args: string[]) =>
   spawnSync("git", args, { cwd, encoding: "utf8", timeout: 120_000, maxBuffer: 32 * 1024 * 1024 });
@@ -92,18 +93,20 @@ export function preflight(repoRoot: string, into: string, branch: string): Merge
  * 快进时直接使用分支提交。分叉时用两个父提交和合并结果生成临时提交，
  * 让下一次预检能从完整历史中选出真实的共同祖先。全程不移动引用或改动工作区。
  */
-export function preflightAll(repoRoot: string, into: string, branches: string[]): MergePreflight[] {
+export function preflightAll(repoRoot: string, into: string, branches: string[], inspect?: ContractCheck,
+  revisions?: ReadonlyMap<string, string>): MergePreflight[] {
   const out: MergePreflight[] = [];
-  let tip = into;
+  let tip = revisions?.get(into) ?? into;
   for (const [index, branch] of branches.entries()) {
+    const ref = revisions?.get(branch) ?? branch;
     const step: MergePreflight = { branch, conflicts: false, files: [], alreadyMerged: false };
     out.push(step);
-    if (alreadyMerged(repoRoot, tip, branch)) {
+    if (alreadyMerged(repoRoot, tip, ref)) {
       step.alreadyMerged = true;
-    } else if (alreadyMerged(repoRoot, branch, tip)) {
-      tip = branch;
+    } else if (alreadyMerged(repoRoot, ref, tip)) {
+      tip = ref;
     } else {
-      const r = git(repoRoot, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", "--", tip, branch]);
+      const r = git(repoRoot, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", "--", tip, ref]);
       const [tree, ...paths] = String(r.stdout ?? "").split("\0");
       if (r.status === 1 && /^[0-9a-f]{40,64}$/.test(tree)) {
         step.conflicts = true;
@@ -114,9 +117,11 @@ export function preflightAll(repoRoot: string, into: string, branches: string[])
         step.error = gitError(r);
         break;
       }
+      try { inspect?.(tip, ref, tree); }
+      catch (e) { step.error = String(e); break; }
       if (index + 1 < branches.length) {
         const commit = git(repoRoot, ["-c", "user.name=JYSHarness", "-c", "user.email=preflight@localhost",
-          "commit-tree", tree, "-p", tip, "-p", branch, "-m", "worktree merge preflight"]);
+          "commit-tree", tree, "-p", tip, "-p", ref, "-m", "worktree merge preflight"]);
         if (commit.status !== 0) {
           step.error = gitError(commit);
           break;
@@ -345,14 +350,21 @@ export async function mergeBranchesAsync(
     /** 与同步版同名（推荐）。历史上这里叫 resolver，两个都接受。 */
     resolve?: (ctx: { repoRoot: string; branch: string; files: string[] }) => Promise<Resolution>;
     resolver?: (ctx: { repoRoot: string; branch: string; files: string[] }) => Promise<Resolution>;
+    inspect?: ContractCheck;
   },
 ): Promise<MergeOutcome> {
   const resolveFn = opts.resolve ?? opts.resolver;
+  let afterConflict = false;
   if (!resolveFn) return { ok: false, into: "", merged: [], error: "mergeBranchesAsync 需要 resolve（或 resolver）回调" };
   const state = prepareMerge(repoRoot, opts.into);
   if (state.error) return state;
   for (const branch of opts.branches) {
     if (!branch || branch === state.into) continue;
+    // Initial preflight stops at the first textual conflict. Continue from the actual resolution.
+    if (afterConflict && opts.inspect) {
+      const [check] = preflightAll(repoRoot, "HEAD", [opts.revisions?.get(branch) ?? branch], opts.inspect);
+      if (check.error) return { ...state, ok: false, error: check.error };
+    }
     const step = mergeStep(repoRoot, branch, opts);
     if (step.status === "skipped") continue;
     if (step.status === "error") return mergeFailure(repoRoot, state, step.error);
@@ -361,6 +373,8 @@ export async function mergeBranchesAsync(
       let resolved: Resolution;
       try {
         resolved = await resolveFn({ repoRoot, branch, files });
+        afterConflict = true;
+        if (resolved.ok && resolved.reviewedTree) opts.inspect?.("HEAD", "MERGE_HEAD", resolved.reviewedTree);
       } catch (err) {
         resolved = { ok: false, detail: String(err) };
       }

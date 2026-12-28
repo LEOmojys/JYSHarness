@@ -6,6 +6,7 @@ import path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { alreadyMerged, checkReviewedTree, currentBranch, mergeDetached, mergeRevision, prepareMerge, type Resolution } from "./worktreeMerge.ts";
 import { canonicalPath, runVerify, withRepoLock } from "./worktreeOps.ts";
+import type { ContractCheck } from "./mergeContracts.ts";
 
 interface QueueOptions {
   into: string;
@@ -17,6 +18,7 @@ interface QueueOptions {
   noFf?: boolean;
   force?: boolean;
   validateInputs: () => void;
+  inspect?: ContractCheck;
   resolve?: (dir: string, branch: string) => Promise<Resolution>;
 }
 
@@ -165,6 +167,7 @@ export async function runMergeQueue(root: string, opts: QueueOptions) {
         checkFailure();
         // 本地 merge.ff=false 可能把可快进的合并变成一个新提交。
         if (fastForward && next.tip !== revision && !opts.force) await testSource(revision, branch);
+        if (next.tip !== revision) opts.inspect?.(tip, revision, next.tip);
         tip = next.tip;
         if (opts.precheck) {
           // 快检必须先通过，才能启动本候选的完整验证及后续推测任务。

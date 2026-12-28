@@ -4,9 +4,10 @@ import type { ReviewFile } from "./conflictReview.ts";
 import type { ReviewSource } from "./reviewDependencies.ts";
 import { metadataValues } from "./reviewMetadata.ts";
 
-type Check = { name: string; run: string; expect: string };
+type Check = { name: string; run: string; expect: string; combined?: true };
 export type BehaviorSpec = { path: string; policy: string; setup: string; checks: Check[] };
-export type GeneratedSpec = BehaviorSpec & { baseline: Observation[] };
+export type GeneratedSpec = BehaviorSpec & { baseline: Observation[]; combinations?: Combination[] };
+type Combination = { name: string; requirements: number[]; order?: "ours-first" | "theirs-first"; reverse?: string };
 
 export function repairAttempts(value: number | undefined, automatic: boolean, manual: boolean): number {
   if (value === undefined) return automatic ? 2 : 0;
@@ -17,7 +18,7 @@ export function repairAttempts(value: number | undefined, automatic: boolean, ma
 }
 const stages = ["base", "ours", "theirs", "candidate"] as const;
 type Observation = Record<typeof stages[number], string> & { name: string; expect: string };
-export type BehaviorReport = { path: string; policy: string; observations: Observation[];
+export type BehaviorReport = { path: string; policy: string; observations: Observation[]; combinations?: Combination[];
   generated?: Pick<BehaviorSpec, "setup" | "checks"> };
 
 export function behaviorSpecs(value: unknown): BehaviorSpec[] {
@@ -113,6 +114,7 @@ export async function probeBehavior(files: ReviewFile[], specs: BehaviorSpec[], 
 // 一边的独有行为须同时区别于祖先和对方。两个分支不能用同一个检查作证。
 export function witness(report: BehaviorReport, side: "ours" | "theirs", name?: string) {
   return report.observations.some(r => (name === undefined || name === r.name) &&
+    !report.combinations?.some(c => c.name === r.name) &&
     r.candidate === r.expect && r[side] === r.expect && r.base !== r.expect &&
     r[side === "ours" ? "theirs" : "ours"] !== r.expect);
 }

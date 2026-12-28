@@ -16,11 +16,17 @@ export function digest(input: unknown) {
 
 // 保留节点边界、运算符、原始字面量及执行顺序。不能用合并审查中宽松的局部证据代替完整语法树。
 export function sourceKey(file: string, source: string | null): string {
+  if (!source || !/\.c?js$/i.test(file)) return digest(["text", source]);
+  return scriptKey(file, source);
+}
+
+/** Full JS/TS syntax comparison for input reviews. Keep the narrower cache eligibility above. */
+export function scriptKey(file: string, source: string): string {
   const raw = () => digest(["text", source]);
-  if (!source || !/\.c?js$/i.test(file) || source.startsWith("#!")) return raw();
+  if (source.startsWith("#!")) return raw();
   try {
     const t: typeof ts = createRequire(import.meta.url)("typescript");
-    const src = t.createSourceFile(file, source, t.ScriptTarget.Latest, true, t.ScriptKind.JS);
+    const src = t.createSourceFile(file, source, t.ScriptTarget.Latest, true);
     if ((src as ts.SourceFile & { parseDiagnostics: readonly ts.Diagnostic[] }).parseDiagnostics.length) return raw();
     const tokens: (number | string)[] = [];
     let end = 0;

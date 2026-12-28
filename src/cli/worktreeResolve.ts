@@ -99,7 +99,7 @@ export async function resolveConflictsWithAgent(
     console.log("冲突修改前已校准 " + count + " 个自动行为检查" +
       (opts.requirements?.length ? "，参考了 " + opts.requirements.length + " 条任务要求" : "，未提供原始需求，仅依据分支差异"));
     for (const spec of generated) {
-      const summary = { path: spec.path, checks: spec.checks.map(c=>c.name) };
+      const summary = { path: spec.path, checks: spec.checks.map(c=>c.name), combinations: spec.combinations };
       console.log("  " + JSON.stringify(summary).replace(/[\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "�"));
     }
   }
@@ -155,6 +155,7 @@ export async function resolveConflictsWithAgent(
   }
 
   const prompt = conflictPrompt(files, branch, opts.verify, opts.requirements) +
+    (generated?.some(s => s.combinations?.length) ? "\n涉及组合规则，请按原始需求的顺序实现，尽可能逐行保留双方的实现语句，以便逐项核查。" : "") +
     (opts.behavior ? "\n行为验收条件：" + JSON.stringify(opts.behavior.map(({ path, policy }) => ({ path, policy }))) : "") +
     (opts.reviewFiles?.length ? "\n还需核对这些只读关联文件的行为：" + JSON.stringify(opts.reviewFiles) : "");
   const error = await edit(prompt);
