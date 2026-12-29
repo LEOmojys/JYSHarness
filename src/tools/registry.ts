@@ -10,6 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { PermissionDecision } from "../permissions/engine.ts";
 import type { Tool, ToolResult, ToolContext } from "./types.ts";
 import { guardPath } from "../sandbox/paths.ts";
+import { inspectMcpInput } from "../mcp/arguments.ts";
 import { redactSecrets } from "../util/redact.ts";
 import { resultHint } from "./resultAccess.ts";
 import { DEFAULT_MAX_OUTPUT_CHARS, truncateOutput, validateAgainstSchema } from "./types.ts";
@@ -24,21 +25,27 @@ import { DEFAULT_MAX_OUTPUT_CHARS, truncateOutput, validateAgainstSchema } from 
  * 做法：工具 schema 里出现常见的路径参数名、在工具自己的检查之外加一个
  * 基于 `guardPath` 的校验；只校验"看起来像路径"的参数，避免误伤普通字符串参数。
  */
-const PATH_INPUT_KEYS = ["file_path", "path", "target", "dest", "file", "filename"];
+export const OUTPUT_PATH_KEYS = ["outPath", "outputPath", "output_path"];
+const PATH_INPUT_KEYS = ["file_path", "path", "target", "dest", "file", "filename", ...OUTPUT_PATH_KEYS];
 
 export function withDefaultsPathGuard(tool: Tool): Tool {
   const props = (tool.inputSchema as { properties?: Record<string, unknown> } | undefined)?.properties ?? {};
   const keys = PATH_INPUT_KEYS.filter((key) => Object.hasOwn(props, key));
-  if (!keys.length) return tool;
+  const mcp = tool.name.startsWith("mcp__");
+  if (!keys.length && !mcp) return tool;
   const access: "read" | "write" = tool.isReadOnly ? "read" : "write";
   return {
     ...tool,
     toolCheck: (input, ctx) => {
       let approval: PermissionDecision | null = null;
-      for (const key of keys) {
-        const raw = input[key];
+      const inspected = mcp ? inspectMcpInput(tool.name, input) : undefined;
+      if (inspected?.invalid) return { behavior: "deny", reason: "tool_check_deny", message: "MCP 参数超出检查上限。" };
+      const paths = inspected?.paths ?? keys.map(key => ({ raw: input[key], output: OUTPUT_PATH_KEYS.includes(key) }));
+      for (const { raw, output } of paths) {
         if (typeof raw !== "string" || !raw.trim()) continue;
-        const { decision } = guardPath(path.resolve(ctx.cwd, raw), { access, policy: ctx.sandbox });
+        const { decision } = guardPath(path.resolve(tool.mcpCwd ?? ctx.cwd, raw), {
+          access: output || inspected?.writes ? "write" : access, policy: ctx.sandbox,
+        });
         if (decision?.behavior === "deny") return decision;
         if (decision?.behavior === "ask") approval ??= decision;
       }

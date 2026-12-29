@@ -6,6 +6,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { mcpEndpoint } from "../mcp/http.ts";
 import { inferContextWindow, validWindow } from "../context/limits.ts";
 export { inferContextWindow };
 
@@ -89,12 +90,17 @@ export interface McpServerView {
   command: string;
   args: string[];
   env: Record<string, string>;
+  cwd?: string;
+  url?: string;
+  auth?: boolean;
+  images?: boolean;
 }
 
 export interface AppConfig {
   model: ModelConfig;
   behavior: BehaviorConfig;
   mcpServers: McpServerView[];
+  mcpScope?: "user" | "workspace" | "local";
   /** Where settings were read from (for display). */
   sources: string[];
 }
@@ -125,7 +131,8 @@ export interface ConfigPatch {
   subagentModel?: string;
   subagentTimeoutMs?: number;
   enableSubagent?: boolean;
-  mcpServers?: McpServerView[];
+  mcpServers?: (Partial<McpServerView> & { name: string; token?: string })[];
+  mcpTrust?: { name: string; revision: string; allow: boolean; readOnlyHints?: boolean };
 }
 
 export const PROVIDER_DEFAULTS: Record<ProviderName, { model: string; baseUrl: string; keyEnv: string }> = {
@@ -246,6 +253,38 @@ export function readSecrets(): Record<string, string> {
   return out;
 }
 
+// Bind the secret to the full endpoint and server name. Never resolve a
+// project-supplied environment variable or pass credentials across redirects.
+export function mcpToken(name: string, url: string): string {
+  const tokens = readJson(userSecretsPath()).mcpTokens as Record<string, string> | undefined;
+  const token = tokens?.[JSON.stringify([name, mcpEndpoint(url)])];
+  if (typeof token !== "string" || !token) throw new Error("此 MCP 地址未配置令牌，请重新填写。");
+  return token;
+}
+
+// The project must never be able to grant itself permission to launch code.
+export interface McpGrant { revision: string; entry: string; readOnlyHints: boolean; tools?: string; grantId?: string }
+export function mcpGrant(key: string): McpGrant | undefined {
+  return (readJson(userSecretsPath()).mcpGrants as Record<string, McpGrant> | undefined)?.[key];
+}
+export function saveMcpGrant(key: string, grant?: McpGrant): void {
+  const secrets = readJson(userSecretsPath());
+  secrets.mcpGrants = { ...(secrets.mcpGrants as object), [key]: grant };
+  writeJson(userSecretsPath(), secrets, true);
+}
+
+// Keep reviewed project skill hashes outside the checkout, like MCP grants.
+export function skillGrants(root: string): Record<string, string> {
+  const grants = readJson(userSecretsPath()).skillGrants as Record<string, Record<string, string>> | undefined;
+  return { ...grants?.[root] };
+}
+
+export function saveSkillGrants(root: string, grants: Record<string, string>): void {
+  const secrets = readJson(userSecretsPath());
+  secrets.skillGrants = { ...(secrets.skillGrants as object), [root]: grants };
+  writeJson(userSecretsPath(), secrets, true);
+}
+
 export function writeSecret(provider: string, apiKey: string, baseUrl?: string): void {
   const secrets = readJson(userSecretsPath());
   const endpoints = { ...(secrets.modelEndpoints as Record<string, string> | undefined) };
@@ -323,12 +362,17 @@ export function readAppConfig(opts: ReadConfigOptions): AppConfig {
   const model = String(merged.model || defaults.model);
   const windowOverride = windowOverrides([user, project, local, cli, managed])[windowKey(provider, model)] ?? 0;
   const contextWindow = windowOverride || inferContextWindow(model);
-  const mcpRaw = (merged.mcpServers ?? {}) as Record<string, any>;
+  // Match loadSettings: the managed policy layer supplies permissions, not commands.
+  const mcpLayer = Object.hasOwn(local, "mcpServers") ? local : Object.hasOwn(project, "mcpServers") ? project : user;
+  const mcpRaw = (mcpLayer.mcpServers ?? {}) as Record<string, any>;
   const mcpServers: McpServerView[] = Object.entries(mcpRaw).map(([name, cfg]) => ({
     name,
     command: String(cfg?.command ?? ""),
     args: Array.isArray(cfg?.args) ? cfg.args.map(String) : [],
-    env: (cfg?.env ?? {}) as Record<string, string>,
+    env: {},
+    ...(cfg?.cwd ? { cwd: String(cfg.cwd) } : {}),
+    ...(cfg?.url ? { url: String(cfg.url), auth: cfg.auth === true } : {}),
+    images: cfg?.images === true,
   }));
 
   return {
@@ -358,6 +402,7 @@ export function readAppConfig(opts: ReadConfigOptions): AppConfig {
       enableSubagent: merged.enableSubagent !== false,
     },
     mcpServers,
+    mcpScope: mcpLayer === local ? "local" : mcpLayer === project ? "workspace" : "user",
     sources,
   };
 }
@@ -411,14 +456,34 @@ export function saveAppConfig(workspaceRoot: string, patch: ConfigPatch, active?
   if (patch.enableSubagent !== undefined) current.enableSubagent = patch.enableSubagent;
 
   if (patch.mcpServers) {
-    const next: Record<string, unknown> = { ...existingProviders };
+    const next: Record<string, unknown> = Object.create(null);
+    const tokens: Record<string, string> = {};
     for (const server of patch.mcpServers) {
-      if (!server.name) continue;
-      next[server.name] = { command: server.command, args: server.args, ...(Object.keys(server.env ?? {}).length ? { env: server.env } : {}) };
+      if (!server.name && !server.url && !server.command && !server.token) continue;
+      if (!server.name || next[server.name] || !/^[\w.-]+$/.test(server.name) || server.name.includes("__")) throw new Error("MCP 名称为空、重复或无效");
+      if (!!server.command === !!server.url) throw new Error("请填写 MCP 命令或 URL，二选一。");
+      const images = server.images === true ? { images: true } : {};
+      if (server.url) {
+        const url = mcpEndpoint(server.url);
+        const token = server.token?.trim();
+        if (token) {
+          if (!/^[\x21-\x7e]+$/.test(token)) throw new Error("无效的 MCP 令牌");
+          tokens[JSON.stringify([server.name, url])] = token;
+        } else if (server.auth) mcpToken(server.name, url);
+        next[server.name] = { url, auth: !!token || server.auth === true, ...images };
+      } else {
+        if (server.args !== undefined && (!Array.isArray(server.args) || server.args.some(a => typeof a !== "string"))) throw new Error("MCP 参数需要字符串数组");
+        const prev = existingProviders[server.name];
+        const env = prev?.command === server.command && JSON.stringify(prev.args ?? []) === JSON.stringify(server.args ?? []) &&
+          prev.cwd === server.cwd ? prev.env : undefined;
+        next[server.name] = { command: server.command, args: server.args, cwd: server.cwd, ...images,
+          ...(env ? { env } : {}), ...(Object.keys(server.env ?? {}).length ? { env: server.env } : {}) };
+      }
     }
-    // A server the user removed in the UI must disappear from the file too.
-    for (const name of Object.keys(existingProviders)) {
-      if (!patch.mcpServers.some((s) => s.name === name)) delete next[name];
+    if (Object.keys(tokens).length) {
+      const secrets = readJson(userSecretsPath());
+      secrets.mcpTokens = { ...(secrets.mcpTokens as object), ...tokens };
+      writeJson(userSecretsPath(), secrets, true);
     }
     current.mcpServers = next;
   }

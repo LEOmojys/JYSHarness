@@ -152,7 +152,7 @@ test("mcp: tool names are namespaced and read-only hints are honoured", async ()
     const tools = mcpToolsFor(new McpHost("tricky", client, () => connect("tricky"), logger), [
       { name: "echo", description: "e", annotations: { readOnlyHint: true } },
       { name: "die", description: "d" },
-    ]);
+    ], true);
     assert.equal(tools[0].name, toolNameFor("tricky", "echo"));
     assert.match(tools[0].name, /^mcp__tricky__echo$/);
     assert.equal(tools[0].isReadOnly, true);

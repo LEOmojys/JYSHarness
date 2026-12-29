@@ -104,7 +104,9 @@ button { font-family: inherit; cursor: pointer; }
 .pill.done { color: var(--green); border-color: rgba(63,185,80,.4); }
 .pill.failed, .pill.killed { color: var(--red); border-color: rgba(248,81,73,.4); }
 
-.skill-item { padding: 6px 4px; border-bottom: 1px solid var(--border); }
+.skill-item { padding: 8px 4px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.skill-item summary { cursor: pointer; color: var(--text); padding: 4px 0; }
+.skill-item pre { max-height: 320px; overflow: auto; white-space: pre-wrap; color: var(--text); }
 .skill-name { font-size: 12px; color: var(--text); font-family: var(--mono); }
 .skill-desc { font-size: 11px; color: var(--muted); margin-top: 2px; }
 
@@ -238,6 +240,28 @@ select { background: var(--panel-2); color: var(--text); border: 1px solid var(-
 .settings-body { padding: 14px 18px; overflow-y: auto; flex: 1; }
 .settings-foot { display: flex; align-items: center; gap: 10px; padding: 12px 18px; border-top: 1px solid var(--border); }
 .settings-foot #settingsMsg { margin-right: auto; }
+.settings-tabs { display: flex; gap: 4px; padding: 8px 16px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.settings-tabs [aria-pressed="true"] { color: var(--accent); background: var(--panel-2); font-weight: 600; }
+.settings-body > [data-page] { padding-top: 0 !important; border-top: 0 !important; }
+.settings-body .skill-item button, #skillManager > button { margin: 4px 6px 6px 0; }
+.settings-body .form-inline { flex-wrap: wrap; }
+.settings-body .extension-actions { margin: 12px 0 18px; }
+.settings-body .form-inline > input[type="text"], #pluginNewName {
+  border: 1px solid var(--border); border-radius: 6px; padding: 8px; background: var(--panel-2); color: var(--text); min-width: 0;
+}
+.settings-body .plugin-row, .settings-body .plugin-title { flex-wrap: wrap; }
+.settings-body .plugin-info { flex: 1 1 205px; }
+.settings-body button.destructive { color: var(--red); }
+dialog.skill-editor { color: var(--text); overflow-wrap: anywhere; }
+dialog.skill-editor::backdrop { background: rgb(20 25 30 / .4); }
+.skill-editor textarea { width: 100%; height: 42vh; padding: 12px; resize: vertical; font: 13px/1.6 var(--mono);
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; }
+.skill-editor .form-inline { justify-content: flex-end; margin-top: 10px; }
+@media (max-width: 560px) {
+  .settings-body .mcp-row { grid-template-columns: 1fr 32px; }
+  .settings-body .mcp-row > input { grid-column: 1; }
+  .settings-body .mcp-row > button { grid-column: 2; grid-row: 1; }
+}
 .settings-section { margin-bottom: 18px; }
 .settings-section h4 { margin: 0 0 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .09em; color: var(--muted); }
 .form-row { display: grid; grid-template-columns: 108px minmax(0, 1fr); align-items: center; gap: 10px; margin-bottom: 8px; }

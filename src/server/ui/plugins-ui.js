@@ -23,7 +23,7 @@ const PLUGIN_SLOTS = {
   statusbar: { mode: "inline", selector: null, fallbackSelector: ".composer-actions" },
   header: { mode: "inline", selector: "pluginHeaderSlot" },
   composer: { mode: "block", selector: "pluginComposerSlot" },
-  settings: { mode: "block", selector: "settingsBody", appendSection: true },
+  settings: { mode: "block", selector: "pluginSettingsHost", appendSection: true },
   drawer: { mode: "block", selector: "pluginDrawerSlot" },
 };
 
@@ -41,9 +41,13 @@ function slotConfig(slot) {
 function applyPluginPanels(panels) {
   pluginPanels = Array.isArray(panels) ? panels.filter((p) => p && p.id && p.asset) : [];
   // 清掉上一轮的挂载点（插件重载/禁用要能立刻反映）
+  for (const cleanup of mounted.values()) {
+    try { cleanup(); } catch { /* 单个插件清理失败不影响其余面板 */ }
+  }
+  mounted.clear();
+  document.querySelector("#panelBody > .plugin-panel")?.remove();
   for (const node of document.querySelectorAll("[data-plugin-slot]")) node.remove();
   for (const btn of document.querySelectorAll("#panelTabs [data-plugin-panel]")) btn.remove();
-  mounted.clear();
 
   const bySlot = new Map();
   for (const panel of pluginPanels) {
@@ -113,12 +117,14 @@ async function mountInto(container, panel) {
   const key = panel.plugin + ":" + panel.id;
   try {
     const mod = await import(panel.asset + "?t=" + Date.now());
+    if (!container.isConnected) return;
     const mountFn = mod && (mod.mount || (mod.default && mod.default.mount));
     if (typeof mountFn !== "function") {
       container.textContent = "插件 " + panel.plugin + " 没有导出 mount(el, api)";
       return;
     }
     const unmount = mounted.get(key);
+    mounted.delete(key);
     if (typeof unmount === "function") {
       try { unmount(); } catch { /* 卸载失败不影响重新挂载 */ }
     }

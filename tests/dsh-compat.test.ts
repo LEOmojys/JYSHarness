@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, writeFileSync, readdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runSkill } from "../src/cli/skill.ts";
+import { approveTestSkills } from "../scripts/approveTestSkills.ts";
 import { discoverSkillsWithWarnings, parseFrontmatter } from "../src/core/skills.ts";
 
 const NL = String.fromCharCode(10);
@@ -41,10 +42,11 @@ test("dsh: enabled:false disables the skill and says why", () => {
   assert.ok(res.warnings.some((w) => /已停用/.test(w)), "要提示是被停用的");
 });
 
-test("dsh: a flat .md skill is discovered and whenToUse is merged into description", () => {
+test("dsh: a flat .md skill is discovered and whenToUse is merged into description", t => {
   const root = ws();
   mkdirSync(path.join(root, ".harness", "skills"), { recursive: true });
   writeFileSync(path.join(root, ".harness", "skills", "active-scan.md"), DSH_SKILL, "utf8");
+  t.after(approveTestSkills(root));
   const res = discoverSkillsWithWarnings(root);
   assert.equal(res.skills.length, 1);
   const s = res.skills[0];

@@ -50,7 +50,7 @@
           <span class="chip warn" id="sandboxWarn" title="OS 沙箱未生效" style="display:none">⚠ 沙箱未强制</span>
           <span class="chip mono" id="statsChip" title="点击查看 Token 与上下文明细">—</span>
           <span class="cost mono" id="costLabel"></span>
-          <button class="ghost" id="settingsBtn" title="模型与权限设置">设置</button>
+          <button class="ghost" id="settingsBtn" title="模型、权限与扩展管理">设置</button>
           <details class="session-options">
             <summary>会话选项</summary>
             <div class="options-sheet">
@@ -208,12 +208,13 @@
   <div class="modal-backdrop hidden" id="settingsModal">
     <div class="modal settings" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
       <div class="settings-head">
-        <h3 id="settingsTitle">设置</h3>
+        <h3 id="settingsTitle">设置与扩展</h3>
         <button class="icon-btn" id="settingsClose" aria-label="关闭设置">×</button>
       </div>
+      <nav class="settings-tabs" id="settingsTabs" aria-label="设置分类"></nav>
       <div class="settings-body" id="settingsBody"></div>
       <div class="settings-foot">
-        <span class="muted small" id="settingsMsg"></span>
+        <span class="muted small" id="settingsMsg" role="status"></span>
         <button class="ghost" id="testConnBtn">测试连接</button>
         <button class="primary" id="saveSettingsBtn">保存</button>
       </div>

@@ -1,4 +1,5 @@
 import { diagnostics } from "../util/excerpts.ts";
+import { MAX_SKILLS_LISTED } from "./skills.ts";
 /**
  * 工具调度的分组规则与结果反馈（从 query.ts 抽出，控制单文件规模）。
  *
@@ -196,8 +197,8 @@ export function timingEvent(state: TimingSource): {
  * 只暴露当前真的能用的工具：没有技能时隐藏 Skill。
  * 长任务里每轮都要为工具 schema 付 token，留一个必然失败的工具不划算。
  */
-export function visibleTools(tools: Tool[], hasSkills: boolean): Tool[] {
-  return hasSkills ? tools : tools.filter((tool) => tool.name !== "Skill");
+export function visibleTools(tools: Tool[], count: number): Tool[] {
+  return tools.filter(t => (t.name !== "Skill" || count > 0) && (t.name !== "SkillSearch" || count > MAX_SKILLS_LISTED));
 }
 
 /** Compare the version actually opened by the tool, before any post-hook can change it. */

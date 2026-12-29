@@ -55,11 +55,8 @@ export interface HarnessSettings {
   permissions?: { allow?: string[]; deny?: string[]; ask?: string[] };
   hooks?: Partial<Record<HookEvent, HookDefinition[]>>;
   compaction?: Partial<CompactionConfig>;
-  /** MCP servers to spawn over stdio. Tools appear as mcp__<server>__<tool>. */
-  mcpServers?: Record<
-    string,
-    { command: string; args?: string[]; env?: Record<string, string>; cwd?: string }
-  >;
+  /** Local stdio or Streamable HTTP. Credentials stay in the user secret store. */
+  mcpServers?: Record<string, import("../mcp/client.ts").McpServerConfig>;
 }
 
 const policyFields = ["permissionMode", "sandboxMode", "approvalPolicy", "autoApproveEdits"] as const;

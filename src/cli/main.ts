@@ -14,6 +14,8 @@ import { ordinaryPrompt, describeDecision, isPermissionMode, isApprovalPolicy, t
 import { formatRule } from "../permissions/rules.ts";
 import { describeHooks } from "../hooks/hooks.ts";
 import { parseArgs, createRuntime, HELP, readGlobalOption } from "./bootstrap.ts";
+import { connectMcpServers } from "../mcp/index.ts";
+import { changeMcpTrust, mcpIdentity } from "../mcp/trust.ts";
 
 class Prompter {
   private rl;
@@ -204,6 +206,21 @@ async function main(): Promise<void> {
   }
 
   const session = runtime.session;
+  if (args.trustMcp) {
+    try {
+      const name = args.trustMcp;
+      const cfg = runtime.settings.mcpServers?.[name];
+      if (!cfg) throw new Error("找不到 MCP 服务 " + name);
+      const { revision } = mcpIdentity(session.workspaceRoot, name, cfg);
+      changeMcpTrust(session.workspaceRoot, cfg, { name, revision, allow: true });
+    } catch (err) {
+      prompter.close();
+      throw err;
+    }
+  }
+  // Keep CLI startup opt-in: a repository's stdio config can launch executables.
+  const mcp = args.mcp ? await connectMcpServers(runtime.settings, logger, session.workspaceRoot) : undefined;
+  if (mcp?.tools.length) session.setExtensionTools(mcp.tools);
   if (interactive) session.jobs.onFinish = job => {
     const code = job.exitCode === undefined ? "" : " exit_code=" + job.exitCode;
     console.log(paint.dim("\n  [后台任务] " + job.id + " " + job.status + code));
@@ -258,6 +275,7 @@ async function main(): Promise<void> {
           logger.debug("usage in=" + ev.usage.inputTokens + " out=" + ev.usage.outputTokens);
           break;
         case "done":
+          if (ev.reason === "skill_unavailable" && args.prompt) process.exitCode = 1;
           if (ev.reason !== "completed") {
             console.log(paint.yellow("  [stopped: " + ev.reason + "]" + (ev.error ? " " + ev.error.slice(0, 300) : "")));
           }
@@ -288,6 +306,7 @@ async function main(): Promise<void> {
     }
   } finally {
     prompter.close();
+    await Promise.all((mcp?.hosts ?? []).map(host => host.close()));
     await session.jobs.killAll();
   }
 
@@ -409,10 +428,12 @@ export async function handleSlash(
       return false;
     }
     case "skills": {
+      session.refreshSkills();
       if (!session.skills.length) console.log(paint.dim("  no skills installed"));
       for (const s of session.skills) {
         const tools = s.allowedTools?.length ? "  [allowed: " + s.allowedTools.join(",") + "]" : "";
-        console.log(paint.dim("  " + s.name.padEnd(18) + " " + s.source.padEnd(8) + " " + s.description + tools));
+        const policy = s.invocation ? " [" + s.invocation + "]" : "";
+        console.log(paint.dim("  " + s.name.padEnd(18) + " " + s.source.padEnd(8) + policy + " " + s.description + tools));
       }
       // 告警不能吞掉：重复名/缺简介是"改了没生效"的头号原因
       for (const w of session.skillWarnings) console.log(paint.yellow("  ! " + w));

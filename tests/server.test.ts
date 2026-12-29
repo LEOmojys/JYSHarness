@@ -1,4 +1,6 @@
 import { test } from "node:test";
+import { createServer } from "node:http";
+import { listenHttp } from "../src/server/http.ts";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -10,6 +12,19 @@ import { Logger } from "../src/util/log.ts";
 import { startServer, type RunningServer } from "../src/server/app.ts";
 
 const logger = new Logger("error");
+
+test("auto-assigned HTTP ports rejected by Fetch are replaced before use", async t => {
+  const server = createServer((_req, res) => res.end("ready"));
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  let starts = 0;
+  server.on("listening", () => { starts++; });
+  server.once("listening", () => {
+    t.mock.method(server, "address", () => ({ port: 6667 }), { times: 1 });
+  });
+  const port = await listenHttp(server, 0, "127.0.0.1");
+  assert.ok(starts >= 2);
+  assert.equal(await (await fetch("http://127.0.0.1:" + port)).text(), "ready");
+});
 
 async function tempWorkspace(): Promise<string> {
   return mkdtemp(path.join(os.tmpdir(), "mh-srv-"));
@@ -95,7 +110,7 @@ async function boot(root: string, turns: MockTurn[], autoApprove: boolean, maxCo
     maxConcurrentTurns,
   });
 
-  let server = await launch();
+  const server = await launch();
   const controller = new AbortController();
   // 首次连接加重试：并行跑大量测试文件时，Windows 上偶发 "fetch failed"
   // （端口刚 listen 就绪、客户端立刻连），那是环境抖动，不是被测逻辑的问题。
@@ -109,12 +124,6 @@ async function boot(root: string, turns: MockTurn[], autoApprove: boolean, maxCo
       if (Date.now() > deadline) {
         await server.close();
         throw err;
-      }
-      // 系统随机端口偶尔会命中 fetch 禁用的端口，原地址重试无效。
-      if (err instanceof Error && err.cause instanceof Error && err.cause.message === "bad port") {
-        await server.close();
-        server = await launch();
-        continue;
       }
       await new Promise((r) => setTimeout(r, 25));
     }

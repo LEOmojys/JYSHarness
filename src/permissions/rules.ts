@@ -34,7 +34,7 @@ export function parseRule(
 ): PermissionRule | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
-  const m = /^([A-Za-z0-9_\-:*]+)\s*(?:\((.*)\))?$/.exec(trimmed);
+  const m = /^([A-Za-z0-9_.\-:*]+)\s*(?:\((.*)\))?$/.exec(trimmed);
   if (!m) return null;
   return {
     source,

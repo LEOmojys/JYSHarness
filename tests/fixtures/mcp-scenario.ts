@@ -3,13 +3,18 @@ import path from "node:path";
 import { connectMcpServers } from "../../src/mcp/index.ts";
 import { McpHost, mcpToolsFor } from "../../src/mcp/tools.ts";
 import { Logger } from "../../src/util/log.ts";
+import { changeMcpTrust, mcpIdentity } from "../../src/mcp/trust.ts";
+import { testWorkspace } from "../../scripts/testWorkspace.ts";
 
 const logger = new Logger("error");
 const fixture = path.resolve("tests/fixtures/mcp-echo.mjs");
 const root = process.cwd();
+process.env.HARNESS_HOME = testWorkspace("echo-grants");
+const cfg = { command: process.execPath, args: [fixture] };
+changeMcpTrust(root, cfg, { name: "echo", revision: mcpIdentity(root, "echo", cfg).revision, allow: true, readOnlyHints: true });
 
 const good = await connectMcpServers(
-  { mcpServers: { echo: { command: process.execPath, args: [fixture] } } },
+  { mcpServers: { echo: cfg } },
   logger,
   root,
 );

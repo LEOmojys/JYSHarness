@@ -56,6 +56,10 @@ export interface HookPayload {
   toolName?: string;
   toolInput?: Record<string, unknown>;
   toolResult?: string;
+  /** Stop only: explicit selection and tool names with a non-error result in this task.
+   * This is not proof of a particular command, exit code or artifact revision. */
+  selectedSkills?: string[];
+  successfulTools?: string[];
   prompt?: string;
 }
 

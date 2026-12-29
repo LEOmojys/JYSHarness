@@ -18,6 +18,8 @@ import { emptyRuleSet } from "../src/permissions/rules.ts";
 import { Logger } from "../src/util/log.ts";
 import { loadPlugins } from "../src/plugins/loader.ts";
 import { connectMcpServers } from "../src/mcp/index.ts";
+import { changeMcpTrust, mcpIdentity } from "../src/mcp/trust.ts";
+import { approveTestSkills } from "./approveTestSkills.ts";
 import { SessionStore } from "../src/session/store.ts";
 
 const NL = String.fromCharCode(10);
@@ -98,11 +100,6 @@ writeFileSync(
 
 // ---------------- 2. 装配真实会话 ----------------
 const pluginResult = await loadPlugins(ws, logger);
-const mcp = await connectMcpServers(
-  { mcpServers: { e2e: { command: process.execPath, args: [mcpFile] } } },
-  logger,
-  ws,
-);
 const store = new SessionStore(path.join(ws, ".harness", "sessions"));
 
 const script = [
@@ -151,6 +148,10 @@ if (realRun) {
 // 真模型模式下必须用 provider 自己的模型名：写死 "mock-1" 会被网关 400 拒绝，
 // 而表现是"一个工具都没调用"，看起来像模型不配合，其实请求就没成功。
 const modelName = realRun ? provider.model : "mock-1";
+approveTestSkills(ws);
+const e2e = { command: process.execPath, args: [mcpFile] };
+changeMcpTrust(ws, e2e, { name: "e2e", revision: mcpIdentity(ws, "e2e", e2e).revision, allow: true });
+const mcp = await connectMcpServers({ mcpServers: { e2e } }, logger, ws);
 const session = new Session({
   workspaceRoot: ws,
   // 推理模型（deepseek-flash 等）会先写 reasoning，512 token 常常全被推理吃掉，

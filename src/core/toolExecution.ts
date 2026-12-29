@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { QueryParams } from "./query.ts";
 import type { HarnessEvent } from "./events.ts";
-import type { ToolResultBlock, ToolUseBlock } from "./types.ts";
+import type { Message, ToolResultBlock, ToolUseBlock } from "./types.ts";
 import type { ToolResult } from "../tools/types.ts";
 import { executeCall, partitionCalls, prepareCall, type PreparedCall } from "../tools/registry.ts";
 import { matchesTool, runHooks } from "../hooks/hooks.ts";
@@ -19,6 +19,7 @@ import { AgentTool } from "../tools/agent.ts";
 import { ReadTool, EditTool, WriteTool } from "../tools/fsTools.ts";
 import { BashTool } from "../tools/shell.ts";
 import { fullRead } from "./inputReview.ts";
+import { loadSkillBody, MAX_SELECTED_SKILLS, type SkillMeta } from "./skills.ts";
 import { versions } from "./inferredInputs.ts";
 import { dependencies, waitForDependencies } from "./jobDependencies.ts";
 import {
@@ -53,11 +54,54 @@ export interface ToolExecutionState extends RepeatTracker {
   toolMs: number;
 }
 
+/** Check the entire selection before prompting for any of its capabilities. */
+export async function preloadSkills(names: string[], params: QueryParams): Promise<string> {
+  if (names.length > MAX_SELECTED_SKILLS) throw new Error("每次任务最多指定 " + MAX_SELECTED_SKILLS + " 个技能。");
+  if (new Set(names).size !== names.length) throw new Error("请勿重复指定同一个技能。");
+  const selected = names.map(name => {
+    const matches = params.toolContext.skills?.filter(s => s.name === name) ?? [];
+    if (!matches.length) throw new Error("技能不可用：" + name + "，请检查名称、启用状态和项目审核状态。");
+    if (matches.length > 1) throw new Error("存在同名技能，请先解决名称冲突。");
+    if (matches[0].invocation === "auto") throw new Error(name + " 仅允许模型自动选择。");
+    return matches[0];
+  });
+  let content = "";
+  for (const [index, skill] of selected.entries()) {
+    content += (index ? "\n" : "") + await preloadSkill(skill, index, params);
+    if (content.length > PRUNE_BUDGET) throw new Error("组合技能正文超出总预算，请减少技能或精简内容。");
+  }
+  // A later approval may have waited while an earlier file or its grant changed.
+  if (selected.length > 1) for (const skill of selected) if (skill.file) loadSkillBody(skill);
+  return content;
+}
+
+/** Restrict lookup to one skill so a hook cannot silently substitute another. */
+async function preloadSkill(skill: SkillMeta, index: number, params: QueryParams): Promise<string> {
+  const name = skill.name;
+  const call: ToolUseBlock = { type: "tool_use", id: "selected-skill-" + index, name: "Skill", input: { name } };
+  const events = executeToolBatch([call], {
+    ...params, toolContext: { ...params.toolContext, skills: [skill], explicitSkill: name, results: undefined },
+  }, { readFiles: new Map(), toolMs: 0, recentCallResults: new Map(), commandFamilies: new Map() });
+  let content = "";
+  for await (const event of events) {
+    if (event.type !== "tool_end") continue;
+    const { result } = event;
+    if (result.isError) throw new Error(result.content.slice(0, 300));
+    if (result.metadata?.truncated || result.content.length > PRUNE_BUDGET)
+      throw new Error("技能内容超出工具结果预算，请精简或拆分后重试。");
+    content = result.content;
+  }
+  if (!content || params.signal.aborted || params.approvals?.current() === false)
+    throw new Error("加载已取消或权限已变化。");
+  return content;
+}
+
 /** One model response. Approvals are serial, execution is bounded, results follow request order. */
 export async function* executeToolBatch(
   toolUses: ToolUseBlock[],
   params: QueryParams,
   state: ToolExecutionState,
+  visible: Message[] = [],
 ): AsyncGenerator<HarnessEvent, { results: ToolResultBlock[]; wroteSomething: boolean }> {
   const resultByCall = new Map<PreparedCall, ToolResultBlock>();
   const lookup = {
@@ -164,7 +208,7 @@ export async function* executeToolBatch(
           // Recheck permissions and the circuit breaker after waiting, before any side effects.
           const transferable = name === "Bash" && !!params.toolContext.jobs?.onForegroundChange && params.toolContext.depth === 0 &&
             batchIndex === batches.length - 1 && unique.size === 1 && params.preloadedToolMap.has("JobOutput");
-          const outcome = await timedExecute(call, params, state, transferable);
+          const outcome = await timedExecute(call, params, state, transferable, visible);
           if (ids.length) {
             outcome.durationMs += dependencyMs;
             outcome.result = { ...outcome.result, metadata: { ...outcome.result.metadata, dependencies: ids, dependencyMs } };
@@ -190,13 +234,16 @@ export async function* executeToolBatch(
         if (original.tool === AgentTool) params.taskBudget?.release(original.request.id);
         for (const call of unique.get(original)!) {
           const { id, name } = call.request;
-          const result = original === call ? outcome.result : {
+          const result: ToolResult = original === call ? outcome.result : {
             ...outcome.result,
             ...(call.tool === AgentTool ? { content: "[Identical delegation shared in this batch.]\n" + outcome.result.content } : {}),
+            ...(name === "Skill" && !outcome.result.isError ? { content: "Same skill as " + original.request.id + " in this batch." } : {}),
             metadata: { ...outcome.result.metadata, dedupedFrom: original.request.id, ...(call.tool === AgentTool ? { reused: true } : {}) },
           };
           resultByCall.set(call, toResultBlock(id, name, result));
-          yield { type: "tool_end", id, name, result, durationMs: original === call ? outcome.durationMs : 0 };
+          // Keep binary payloads out of event streams and tool logs.
+          const { images: _images, ...eventResult } = result;
+          yield { type: "tool_end", id, name, result: eventResult, durationMs: original === call ? outcome.durationMs : 0 };
         }
       }
     } finally {
@@ -246,6 +293,7 @@ async function timedExecute(
   params: QueryParams,
   state: ToolExecutionState,
   transferable: boolean,
+  visible: Message[],
 ): Promise<{ result: ToolResult; durationMs: number }> {
   const started = Date.now();
   // 熔断：同一个工具连续失败多次后先歇一会。
@@ -278,9 +326,12 @@ async function timedExecute(
   }
   const mutation = call.tool === EditTool || call.tool === WriteTool;
   const conflict = mutation && params.toolContext.depth > 0 ? params.progress?.conflict.bind(params.progress) : undefined;
+  // MCP connections are shared. Cancel only this session's request on a policy change.
+  const signal = params.approvals && call.request.name.startsWith("mcp__")
+    ? AbortSignal.any([params.signal, params.approvals.signal]) : params.signal;
   const result = await params.operations!.run(call, params.toolContext.cwd, operation => executeCall(call, {
     resultBudget: PRUNE_BUDGET,
-    ...params.toolContext, ...operation, transferable, signal: params.signal, readRules: params.permission.rules, checkApproval: call.checkApproval,
+    ...params.toolContext, ...operation, transferable, signal, readRules: params.permission.rules, checkApproval: call.checkApproval,
     runSubagent: call.tool === AgentTool && delegate ? (prompt, opts) => delegate(prompt, opts, call.request.id) : delegate,
     sharedEdits: mutation ? params.toolContext.sharedEdits : undefined, onWriteConflict: conflict,
     onCommittedText: mutation
@@ -330,6 +381,15 @@ async function timedExecute(
     { cwd: params.toolContext.cwd, logger: params.logger, signal: params.signal },
   );
   let content = result.content;
+  // Compare only after permission, version and hook checks. A summary or a pruned
+  // result is not the full playbook. Never suppress new hook feedback.
+  if (call.request.name === "Skill" && !result.isError && !result.metadata?.truncated &&
+      content.startsWith("<skill ") && content.endsWith("</skill>") &&
+      visible.some(m => m.role === "user" && m.content.some(b =>
+        b.type === "tool_result" ? !b.is_error && b.content === content :
+        b.type === "text" && b.text === params.ephemeralContext && b.text.includes(content)))) {
+    content = "Skill already in context. Use the existing instructions.";
+  }
   // Keep the reference in the tail even when a hook adds a large diagnostic.
   const lookup = lookupHint(content);
   if (lookup) content = content.slice(0, -lookup.length);

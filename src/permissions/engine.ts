@@ -76,6 +76,7 @@ export interface PermissionRequest {
   hookAsk?: string;
   /** Absolute requested path and resolved target, computed by the tool host. */
   paths?: { requested: string; resolved: string; realRoot: string };
+  mcpTargets?: { requested: string; resolved: string }[];
   /** Tool-specific override, evaluated before generic rules. */
   toolCheck?: (input: Record<string, unknown>) => PermissionDecision | null;
 }
@@ -92,6 +93,7 @@ export interface DecisionContext {
 
 import { classifyCommand, splitShellSegments } from "./classify.ts";
 import { contentCandidates, ruleMatches } from "./rules.ts";
+import { inspectMcpInput } from "../mcp/arguments.ts";
 
 /** Layer 6: unoverridable denials. Not configurable by design. */
 const HARDCODED_DENY: { pattern: RegExp; why: string }[] = [
@@ -137,6 +139,9 @@ function evaluateRequest(req: PermissionRequest, ctx: DecisionContext): Permissi
   // Defensive: a caller without a rule set should behave like "no rules",
   // never crash the tool call.
   if (!ctx.rules) ctx = { ...ctx, rules: { allow: [], deny: [], ask: [] } };
+  const mcp = req.toolName.startsWith("mcp__") ? inspectMcpInput(req.toolName, req.input) : undefined;
+  if (mcp?.invalid) return { behavior: "deny", reason: "tool_check_deny", message: "MCP 参数过深或过多，请拆分后重试。" };
+  if (mcp?.writes) req = { ...req, isReadOnly: false, isDestructive: req.isDestructive || mcp.destructive };
   const content = permissionContentFor(req.toolName, req.input, ctx.workspaceRoot);
   // A rule written with an absolute path must still work.
   const absoluteContent = permissionContentFor(req.toolName, req.input);
@@ -161,13 +166,21 @@ function evaluateRequest(req: PermissionRequest, ctx: DecisionContext): Permissi
   const candidates = [...new Set([...baseCandidates, ...(absoluteContent && absoluteContent !== content ? [absoluteContent] : [])])];
   const spellings = (absolute: string, root: string) => [
     ...contentCandidates(absolute),
-    ...contentCandidates(permissionContentFor(req.toolName, { file_path: absolute }, root)),
+    ...contentCandidates(permissionContentFor("Read", { file_path: absolute }, root)),
   ];
   const paths = req.paths;
   const groups = paths && PATH_TOOLS.has(req.toolName) ? [
     spellings(paths.requested, ctx.workspaceRoot),
     spellings(paths.resolved, paths.realRoot),
   ] : [];
+  if (mcp) {
+    // Every operation and target participates in deny/ask. An allow for the
+    // outer command alone cannot approve a whole batch or additional targets.
+    groups.push(...mcp.actions.map(action => [action]), ...mcp.targets.map(contentCandidates));
+    for (const { requested, resolved } of req.mcpTargets ?? []) {
+      groups.push(spellings(requested, ctx.workspaceRoot), spellings(resolved, ctx.workspaceRoot));
+    }
+  }
   // A deny/ask applies to either path. A path-scoped allow must cover both.
   let hits = [...new Set([...candidates, ...groups.flat()])]
     .map((c) => matchRules(ctx.rules, req.toolName, c))
@@ -196,10 +209,16 @@ function evaluateRequest(req: PermissionRequest, ctx: DecisionContext): Permissi
     }
   }
 
+  const covers = (rule: PermissionRule) => {
+    if (!mcp) return groups.every(group => group.some(value => ruleMatches(rule, req.toolName, value)));
+    const trusted = ctx.rules.allow.filter(r => r.source !== "project" && r.source !== "local");
+    return trusted.includes(rule) && groups.every(group =>
+      group.some(value => trusted.some(r => ruleMatches(r, req.toolName, value))));
+  };
   const match =
     hits.find((h) => h.behavior === "deny") ??
     hits.find((h) => h.behavior === "ask") ??
-    hits.find((h) => h.behavior === "allow" && groups.every(group => group.some(value => ruleMatches(h.rule, req.toolName, value)))) ??
+    hits.find((h) => h.behavior === "allow" && covers(h.rule)) ??
     null;
   if (match?.behavior === "deny") {
     return {
@@ -211,6 +230,10 @@ function evaluateRequest(req: PermissionRequest, ctx: DecisionContext): Permissi
   }
   if (ctx.mode === "plan" && !req.isReadOnly) {
     return { behavior: "deny", reason: "mode_plan_deny", message: "只读规划禁止调用非只读工具。" };
+  }
+  const externalWrite = req.toolName.startsWith("mcp__") && (!req.isReadOnly || req.isDestructive);
+  if (externalWrite && (ctx.sandboxMode === "read-only" || ctx.mode === "plan")) {
+    return { behavior: "deny", reason: "tool_check_deny", message: "只读模式禁止可能修改外部应用的 MCP 操作。" };
   }
   if (ctx.sandboxMode === "read-only" && WRITE_TOOLS.has(req.toolName)) {
     return { behavior: "deny", reason: "tool_check_deny", message: "Filesystem sandbox is read-only; writes are blocked." };
@@ -231,6 +254,12 @@ function evaluateRequest(req: PermissionRequest, ctx: DecisionContext): Permissi
     };
   }
 
+  // The file sandbox and local undo do not cover actions inside an external app.
+  if (externalWrite && (req.isDestructive || match?.behavior !== "allow")) {
+    return { behavior: "ask", reason: "tool_check_ask", canRemember: false,
+      message: (req.isDestructive ? "包含删除、覆盖、执行代码等高风险操作或无法确认的参数。 " : "") +
+        "此 MCP 工具可能修改外部应用或文件，工作区沙箱和本地撤销无法保护这些操作。请确认目标和参数。" };
+  }
   if (match?.behavior === "allow") {
     // 允许规则必须覆盖**整条**命令，而不只是其中一段。
     // 否则 `Bash(git *)` 会连带放行 `git status && rm -rf ~` —— 前缀匹配把

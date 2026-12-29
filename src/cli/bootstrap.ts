@@ -27,6 +27,8 @@ export interface Args {
   print: boolean;
   maxTurns?: number;
   noSubagent: boolean;
+  mcp?: boolean;
+  trustMcp?: string;
   debug: boolean;
   agentMode?: string;
   port?: number;
@@ -43,7 +45,7 @@ export interface Args {
  */
 export const GLOBAL_VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--provider", "--model", "--script", "--mode", "--approval", "--edits", "--sandbox", "--resume",
-  "--workspace", "--max-turns", "--agent-mode", "--port",
+  "--workspace", "--max-turns", "--agent-mode", "--port", "--trust-mcp",
 ]);
 
 /** Shared by dispatch and argument parsing so both consume the same tokens. */
@@ -62,6 +64,7 @@ export function readGlobalOption(argv: readonly string[], index: number): { size
     case "--open": return { size: 1, values: { open: true } };
     case "-y": case "--yes": return { size: 1, values: { yes: true } };
     case "--no-subagent": return { size: 1, values: { noSubagent: true } };
+    case "--mcp": return { size: 1, values: { mcp: true } };
     case "--debug": return { size: 1, values: { debug: true } };
     case "-h": case "--help": return { size: 1, values: { print: true, mode: "help" } };
   }
@@ -69,6 +72,7 @@ export function readGlobalOption(argv: readonly string[], index: number): { size
   const value = required();
   switch (flag) {
     case "--workspace": return { size: 2, values: { workspace: path.resolve(value) } };
+    case "--trust-mcp": return { size: 2, values: { trustMcp: value, mcp: true } };
     case "--max-turns": return { size: 2, values: { maxTurns: Number(value) } };
     case "--port": return { size: 2, values: { port: Number(value) } };
     // 连字符名与字段名不同，必须显式映射（`agent-mode`.slice(2) 是 "agent-mode"）
@@ -101,10 +105,11 @@ export const HELP = [
   "  jys serve [--port 4317]      web UI in a browser (--open to launch it)",
   "  jys repl                     interactive terminal session",
   "  jys plugin <command>         manage plugins (jys plugin --help)",
-  "  jys skill <list|import-dsh>  list skills or import a directory of skills",
+  "  jys skill <list|trust|revoke|import-dsh>  manage skills and project trust",
   "  jys worktree <command>       manage project worktrees",
   "  jys check [--entropy]        architecture + entropy checks (--json, --install-hook)",
   "  jys \"fix the failing test\"   one-shot prompt, then exit",
+  "  jys '$review $format TASK'   preload up to three approved skills for this task",
   "",
   "Options:",
   "  --provider <anthropic|openai|deepseek|mock>   default: settings or anthropic",
@@ -122,6 +127,8 @@ export const HELP = [
   "  -y, --yes                    auto-approve ordinary prompts only (demos/tests)",
   "  --max-turns <n>              hard cap on loop iterations",
   "  --no-subagent                disable the Agent tool",
+  "  --mcp                        connect approved MCP servers in CLI/REPL",
+  "  --trust-mcp <name>           approve current server config for this workspace and connect",
   "",
   "Slash commands: /help /status /mode /approval /edits /audit /revoke /sandbox /compact /context /cost /clear /sessions /resume /rules /hooks /agents /skills /exit",
 ].join("\n");

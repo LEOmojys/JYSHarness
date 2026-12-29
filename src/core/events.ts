@@ -17,6 +17,7 @@ export type TerminalReason =
   | "model_error"
   | "stop_hook_prevented"
   | "review_required"
+  | "skill_unavailable"
   | "stalled"
   | "max_output_tokens"
   | "blocking_limit";

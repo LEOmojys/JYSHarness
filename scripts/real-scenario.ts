@@ -17,6 +17,8 @@ import { loadSettings } from "../src/core/config.ts";
 import { createProvider } from "../src/providers/index.ts";
 import { loadPlugins } from "../src/plugins/loader.ts";
 import { connectMcpServers } from "../src/mcp/index.ts";
+import { changeMcpTrust, mcpIdentity } from "../src/mcp/trust.ts";
+import { approveTestSkills } from "./approveTestSkills.ts";
 import { SessionStore } from "../src/session/store.ts";
 
 const NL = String.fromCharCode(10);
@@ -130,7 +132,10 @@ const loaded = await loadSettings(ws);
 const resolved = createProvider({ settings: loaded.settings });
 console.log("provider =", resolved.provider.id, "| model =", resolved.model, "| note =", resolved.note);
 const pluginResult = await loadPlugins(ws, logger);
-const mcp = await connectMcpServers({ mcpServers: { e2e: { command: process.execPath, args: [mcpFile] } } }, logger, ws);
+approveTestSkills(ws);
+const e2e = { command: process.execPath, args: [mcpFile] };
+changeMcpTrust(ws, e2e, { name: "e2e", revision: mcpIdentity(ws, "e2e", e2e).revision, allow: true });
+const mcp = await connectMcpServers({ mcpServers: { e2e } }, logger, ws);
 const store = new SessionStore(path.join(ws, ".harness", "sessions"));
 
 const session = new Session({

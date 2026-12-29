@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { loadPlugins, inspectPlugins, setPluginEnabled, discoverPlugins } from "../src/plugins/loader.ts";
 import { discoverSkills, skillsPromptSection, loadSkillBody } from "../src/core/skills.ts";
+import { approveTestSkills } from "../scripts/approveTestSkills.ts";
 import type { HarnessEvent } from "../src/core/events.ts";
 import { Session } from "../src/core/session.ts";
 import { MockProvider } from "../src/providers/mock.ts";
@@ -159,9 +160,10 @@ test("plugin: entry cannot escape the plugin folder", () => {
   });
 });
 
-test("skill: the index is bounded but hidden skills still load", async () => {
+test("skill: the index is bounded but hidden skills still load", async t => {
   const ws = mkdtempSync(path.join(os.tmpdir(), "jys-skill-cap-"));
   for (let i = 0; i < 60; i++) writeSkill(ws, "s" + String(i).padStart(2, "0"), "长描述".repeat(30), "body " + i);
+  t.after(approveTestSkills(ws));
   const skills = discoverSkills(ws);
   assert.equal(skills.length, 60);
   const section = skillsPromptSection(skills);
@@ -192,9 +194,10 @@ test("skill: user-level skills follow HARNESS_HOME like plugins do", async () =>
   }
 });
 
-test("skill: an unknown name lists what is available", async () => {
+test("skill: an unknown name lists what is available", async t => {
   const ws = mkdtempSync(path.join(os.tmpdir(), "jys-skill-unknown-"));
   writeSkill(ws, "alpha", "d", "BODY");
+  t.after(approveTestSkills(ws));
   const { session } = makeSession(ws, [{ text: "a", toolCalls: [{ name: "Skill", input: { name: "nope" } }] }, { text: "done" }]);
   await session.init();
   const events = await drain(session.send("go", new AbortController().signal));
@@ -204,7 +207,7 @@ test("skill: an unknown name lists what is available", async () => {
   assert.match(call.result.content, /alpha/);
 });
 
-test("skill: allowed-tools is surfaced but never auto-approves", async () => {
+test("skill: allowed-tools is surfaced but never auto-approves", async t => {
   const ws = mkdtempSync(path.join(os.tmpdir(), "jys-skill-allowed-"));
   mkdirSync(path.join(ws, ".harness", "skills", "deploy"), { recursive: true });
   writeFileSync(
@@ -212,6 +215,7 @@ test("skill: allowed-tools is surfaced but never auto-approves", async () => {
     ["---", "name: deploy", "description: 发布流程", "allowed-tools: Bash, Read", "---", "步骤……"].join(NL),
     "utf8",
   );
+  t.after(approveTestSkills(ws));
   const skills = discoverSkills(ws);
   assert.deepEqual(skills[0].allowedTools, ["Bash", "Read"]);
 
@@ -224,7 +228,7 @@ test("skill: allowed-tools is surfaced but never auto-approves", async () => {
   assert.equal(session.mode, "bypassPermissions");
 });
 
-test("skill: discovery problems are reported, not silently dropped", async () => {
+test("skill: discovery problems are reported, not silently dropped", async t => {
   const ws = mkdtempSync(path.join(os.tmpdir(), "jys-skill-warn-"));
   // 缺 description
   writeSkill(ws, "nodesc", "", "body");
@@ -232,6 +236,7 @@ test("skill: discovery problems are reported, not silently dropped", async () =>
   mkdirSync(path.join(ws, ".harness", "skills", "noname"), { recursive: true });
   writeFileSync(path.join(ws, ".harness", "skills", "noname", "SKILL.md"), ["---", "description: 只有简介", "---", "body"].join(NL), "utf8");
   const { discoverSkillsWithWarnings } = await import("../src/core/skills.ts");
+  t.after(approveTestSkills(ws));
   const discovery = discoverSkillsWithWarnings(ws);
   assert.ok(discovery.skills.some((s) => s.name === "nodesc"), "the skill still loads");
   assert.ok(discovery.warnings.some((w) => /description/.test(w)), JSON.stringify(discovery.warnings));

@@ -5,9 +5,26 @@
  * （UTF-8 分帧、超限语义、状态码分类、静态文件路径），值得单独成文件并被单独测试。
  */
 import { readFile } from "node:fs/promises";
+import { once } from "node:events";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
+
+// Windows can assign ephemeral ports below 15000. Fetch rejects these before
+// sending a request. Non-privileged entries from https://fetch.spec.whatwg.org/#bad-port
+const badPorts = new Set([1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
+  6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080]);
+
+export async function listenHttp(server: Server, port: number, host: string): Promise<number> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    server.listen(port, host);
+    await once(server, "listening");
+    const actual = (server.address() as { port: number }).port;
+    if (port !== 0 || !badPorts.has(actual)) return actual;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+  throw new Error("无法自动分配浏览器可访问的端口，请指定端口。");
+}
 
 export const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "ui");
 

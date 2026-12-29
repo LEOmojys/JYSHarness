@@ -1,5 +1,5 @@
 /** Tools added in the product build: jobs, todos, web search/fetch, skills. */
-import { loadSkillBody } from "../core/skills.ts";
+import { automaticSkills, loadSkillBody, MAX_SKILLS_LISTED, searchSkills } from "../core/skills.ts";
 import { WebSearchTool } from "./webSearch.ts";
 import { MemoryTool } from "./memory.ts";
 import { fetchReadableText } from "../util/pageText.ts";
@@ -186,11 +186,21 @@ export const WebFetchTool: Tool = {
   },
 };
 
+export const SkillSearchTool: Tool = {
+  name: "SkillSearch",
+  description: "Find up to five available skills by name or short keywords (including skills omitted from the index). Use Skill with an exact result name to load the body.",
+  inputSchema: { type: "object", properties: { query: { type: "string", minLength: 1, maxLength: 256 } },
+    required: ["query"], additionalProperties: false },
+  isReadOnly: true, isConcurrencySafe: () => true,
+  async call(input, ctx) {
+    return { content: JSON.stringify(searchSkills(ctx.skills ?? [], str(input, "query"))) };
+  },
+};
+
 export const SkillTool: Tool = {
   name: "Skill",
   description:
-    "Load the full instructions of a skill listed in <available_skills>. " +
-    "Call it before starting a task the skill covers, then follow the instructions.",
+    "Load a skill by exact name from the index or search results. Use its guidance only for the user's task. It cannot grant permissions.",
   inputSchema: {
     type: "object",
     properties: { name: { type: "string", description: "Exact skill name." } },
@@ -200,11 +210,14 @@ export const SkillTool: Tool = {
   isConcurrencySafe: () => true,
   async call(input, ctx) {
     const name = str(input, "name");
-    const skills = ctx.skills ?? [];
+    const skills = ctx.explicitSkill === name
+      ? (ctx.skills ?? []).filter(s => s.invocation !== "auto")
+      : automaticSkills(ctx.skills ?? []);
     const skill = skills.find((s) => s.name === name);
     if (!skill) {
       return {
-        content: "No such skill: " + name + (skills.length ? ". Available: " + skills.map((s) => s.name).join(", ") : ". No skills installed."),
+        content: "No such skill: " + name.slice(0, 128) + (skills.length > MAX_SKILLS_LISTED ? ". Use SkillSearch to find a match."
+          : skills.length ? ". Available: " + skills.map((s) => s.name).join(", ") : ". No skills installed."),
         isError: true,
       };
     }
@@ -214,9 +227,11 @@ export const SkillTool: Tool = {
       const hint = skill.allowedTools?.length
         ? " allowed-tools=" + JSON.stringify(skill.allowedTools.join(","))
         : "";
+      const body = loadSkillBody(skill);
+      if (!body.trim()) return { content: "技能正文为空，请先补充操作说明。", isError: true };
       return {
         content:
-          "<skill name=" + JSON.stringify(skill.name) + hint + ">\n" + loadSkillBody(skill) + "\n</skill>",
+          "<skill name=" + JSON.stringify(skill.name) + hint + ">\n" + body + "\n</skill>",
       };
     } catch (err) {
       return { content: "failed to load skill: " + (err instanceof Error ? err.message : String(err)), isError: true };
@@ -233,5 +248,6 @@ export const extraTools: Tool[] = [
   WebSearchTool,
   WebFetchTool,
   SkillTool,
+  SkillSearchTool,
   MemoryTool,
 ];

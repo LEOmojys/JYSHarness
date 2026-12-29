@@ -4,6 +4,7 @@ import type { SandboxPolicy } from "../sandbox/paths.ts";
 import type { Logger } from "../util/log.ts";
 
 export interface ToolResult {
+  images?: import("../core/types.ts").ImageBlock[];
   /** Content handed back to the model as the tool_result body. */
   content: string;
   isError?: boolean;
@@ -57,6 +58,8 @@ export interface ToolContext {
   approvedMemoryRevision?: string;
   todos?: import("../core/todos.ts").TodoStore;
   skills?: import("../core/skills.ts").SkillMeta[];
+  /** Set by the harness for one user-requested preload, never taken from tool input. */
+  explicitSkill?: string;
   checkpoints?: import("../core/checkpoints.ts").CheckpointStore;
 }
 
@@ -66,6 +69,8 @@ export interface Tool {
   readonly inputSchema: JSONSchema;
   readonly isReadOnly: boolean;
   readonly isDestructive?: boolean;
+  /** A local MCP process may resolve relative paths in a different directory. */
+  readonly mcpCwd?: string;
   /** Whether this call may run concurrently with sibling calls. */
   isConcurrencySafe(input: Record<string, unknown>): boolean;
   /** Cheap, tool-local validation performed before permissions. */

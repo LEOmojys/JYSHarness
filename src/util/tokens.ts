@@ -74,7 +74,7 @@ export function estimateToolTokens(tools: { name: string; description: string; i
 }
 
 export function estimateMessagesTokens(
-  messages: { content: { type: string; text?: string; content?: string; input?: unknown; name?: string }[] }[],
+  messages: { content: { type: string; text?: string; content?: string; input?: unknown; name?: string; images?: unknown[] }[] }[],
   estimate = estimateTokens,
 ): number {
   let total = 0;
@@ -83,7 +83,7 @@ export function estimateMessagesTokens(
       // Base estimate excludes display-only reasoning. queryLoop adds any model-specific replay.
       if (b.type === "thinking") continue;
       if (b.type === "text") total += estimate(b.text ?? "");
-      else if (b.type === "tool_result") total += estimate(b.content ?? "");
+      else if (b.type === "tool_result") total += estimate(b.content ?? "") + (b.images?.length ?? 0) * 1200;
       else if (b.type === "tool_use")
         total += estimate((b.name ?? "") + JSON.stringify(b.input ?? {}));
       else if (b.type === "image") total += 1200; // provider-side image cost, roughly

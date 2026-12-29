@@ -233,9 +233,17 @@ export function toWire(messages: Message[], system: string, deepseekToolModel?: 
       .map((b) => b.text)
       .join("");
     const images = m.content.filter((b): b is ImageBlock => b.type === "image");
-    if (images.length) {
+    if (images.length || results.some(r => r.images?.length)) {
       // Multimodal content must use the array form.
       const parts: unknown[] = [];
+      // Chat Completions needs all tool replies before any user image part.
+      for (const result of results) {
+        if (!result.images?.length) continue;
+        parts.push({ type: "text", text: "MCP images for tool_call_id " + result.tool_use_id });
+        for (const img of result.images) {
+          parts.push({ type: "image_url", image_url: { url: "data:" + img.mediaType + ";base64," + img.data } });
+        }
+      }
       if (text.length) parts.push({ type: "text", text });
       for (const img of images) {
         parts.push({

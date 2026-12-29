@@ -6,6 +6,7 @@ import { guardPath, isInside, realResolve } from "../sandbox/paths.ts";
 import { num, str, bool, type Tool, type ToolContext } from "./types.ts";
 import { fileVersion, lookupRead, storeRead } from "../util/readCache.ts";
 import { protectedRead } from "../sandbox/readPolicy.ts";
+import { MAX_IMAGE_BYTES, toolImage } from "./image.ts";
 import { restrictedSearchPath } from "../permissions/rules.ts";
 import { REDACTED, redactSecrets } from "../util/redact.ts";
 import type { PermissionDecision } from "../permissions/engine.ts";
@@ -92,6 +93,7 @@ export const ReadTool: Tool = {
     type: "object",
     properties: {
       file_path: { type: "string", description: "Absolute or workspace-relative path." },
+      as_image: { type: "boolean", description: "Request one-time approval to view a local PNG/JPEG/WebP up to 3 MiB, e.g. an MCP render saved to disk." },
       offset: { type: "integer", minimum: 1, description: "1-based first line to return." },
       column: { type: "integer", minimum: 1, description: "1-based UTF-16 column after masking. Use with limit=1 for a 2k-character excerpt, or omit limit for larger pages." },
       limit: { type: "number", description: "Maximum lines. Without a limit, returns a page (~8k characters); continue at the reported offset." },
@@ -100,13 +102,34 @@ export const ReadTool: Tool = {
   },
   isReadOnly: true,
   isConcurrencySafe: () => true,
-  toolCheck: (input, ctx) => pathCheck(input, ctx, "read"),
+  toolCheck(input, ctx) {
+    const decision = pathCheck(input, ctx, "read");
+    if (decision?.behavior === "deny" || input.as_image !== true) return decision;
+    return { behavior: "ask", reason: "tool_check_ask", canRemember: false,
+      message: (decision?.message ?? "") + "图片原始内容无法文本脱敏，将写入会话并发送给模型。仅本次允许读取这张图？" };
+  },
   async call(input, ctx) {
     const abs = fileTarget(input, ctx);
     const info = await stat(abs).catch(() => null);
     if (!info) return { content: "Error: file not found: " + abs, isError: true };
     if (info.isDirectory()) return { content: "Error: path is a directory: " + abs, isError: true };
     if (!info.isFile()) return { content: "Error: expected a regular file", isError: true };
+    if (input.as_image === true) {
+      if (info.size > MAX_IMAGE_BYTES) return { content: "Image exceeds 3 MiB. Render a smaller preview.", isError: true };
+      const file = await open(abs, "r");
+      try {
+        const bytes = Buffer.alloc(info.size);
+        const { bytesRead } = await file.read(bytes, 0, info.size, 0);
+        ctx.signal.throwIfAborted();
+        if (bytesRead !== info.size || fileVersion(info) !== fileVersion(await file.stat()) ||
+            ctx.checkApproval?.() === false || fileTarget(input, ctx) !== abs) {
+          return { content: "Image or permission changed during read.", isError: true };
+        }
+        const image = toolImage(bytes);
+        return image ? { content: "Local image attached (" + image.mediaType + ")", images: [image] }
+          : { content: "Expected a PNG, JPEG or WebP image.", isError: true };
+      } finally { await file.close(); }
+    }
     const offset = Math.max(1, Math.floor(num(input,"offset",1)));
     const limit = input.limit === undefined ? 0 : Math.max(1,Math.floor(num(input,"limit",2000)));
     const column = Math.max(1,Math.floor(num(input,"column",1)));

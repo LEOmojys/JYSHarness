@@ -166,6 +166,12 @@ export function microcompact(
         };
         return stub;
       }
+      if (b.type === "tool_result" && b.images?.length) {
+        changed = true;
+        stubbed++;
+        const { images, ...text } = b;
+        return { ...text, content: b.content + "\n[" + images.length + " earlier images removed by compaction]" };
+      }
       if (b.type === "tool_use") {
         const size = JSON.stringify(b.input ?? {}).length;
         if (size > maxInput) {

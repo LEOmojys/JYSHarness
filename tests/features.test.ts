@@ -11,6 +11,7 @@ import { Logger } from "../src/util/log.ts";
 import { spawn } from "node:child_process";
 import { mcpToolsFor } from "../src/mcp/tools.ts";
 import { discoverSkills } from "../src/core/skills.ts";
+import { approveTestSkills } from "../scripts/approveTestSkills.ts";
 import { JobManager } from "../src/core/jobs.ts";
 import { BackgroundPool } from "../src/core/backgroundPool.ts";
 import { startServer } from "../src/server/app.ts";
@@ -94,7 +95,8 @@ test("mcp: adapter maps names, schemas and concurrency from tool metadata", () =
     ],
     callTool: async (n: string) => ({ content: "called " + n, isError: false }),
   };
-  const tools = mcpToolsFor(fake);
+  assert.equal(mcpToolsFor(fake)[0].isReadOnly, false);
+  const tools = mcpToolsFor(fake, fake.tools, true);
   assert.deepEqual(tools.map((t) => t.name), ["mcp__srv__ro", "mcp__srv__rw"]);
   assert.equal(tools[0].isReadOnly, true);
   assert.equal(tools[0].isConcurrencySafe({}), true);
@@ -104,7 +106,7 @@ test("mcp: adapter maps names, schemas and concurrency from tool metadata", () =
 
 /* ---------------- skills ---------------- */
 
-test("skills: discovery, prompt injection and the Skill tool", async () => {
+test("skills: discovery, prompt injection and the Skill tool", async t => {
   const root = await tempWorkspace();
   const dir = path.join(root, ".harness", "skills", "deploy");
   await mkdir(dir, { recursive: true });
@@ -113,6 +115,7 @@ test("skills: discovery, prompt injection and the Skill tool", async () => {
     "---\nname: deploy\ndescription: How to ship this service.\n---\n\n# Deploy\n1. run the pipeline\n",
     "utf8",
   );
+  t.after(approveTestSkills(root));
   const skills = discoverSkills(root);
   assert.equal(skills.length, 1);
   assert.equal(skills[0].name, "deploy");

@@ -13,6 +13,7 @@
 import { pushMetaNote, syncHistory, timingEvent } from "./toolSchedule.ts";
 import { backgroundUpdates, executeToolBatch, type ToolExecutionState } from "./toolExecution.ts";
 import { ToolOperations } from "./toolOperations.ts";
+import { mcpCatalog } from "../mcp/catalog.ts";
 import { TaskBudgetExceeded, type TaskBudget } from "./taskBudget.ts";
 import type { TaskBoard, WatchedFiles } from "./taskBoard.ts";
 import type { InferredInputs } from "./inferredInputs.ts";
@@ -51,6 +52,7 @@ export interface QueryParams {
   messages: Message[];
   tools: Tool[];
   preloadedToolMap: Map<string, Tool>;
+  onVisibleTools?: (tools: Tool[]) => void;
   permission: DecisionContext;
   approvals?: TaskApprovals;
   toolContext: ToolContext;
@@ -86,6 +88,7 @@ export interface QueryParams {
    * 从本轮用户消息传入，不写入转录，并在本轮工具循环中保持位置稳定。
    */
   ephemeralContext?: string;
+  selectedSkills?: string[];
   /** 估算器校准（会话级）：用真实 inputTokens 修正压缩阈值。 */
   calibrator?: TokenCalibrator;
   /**
@@ -180,7 +183,14 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
     readOnlyStreak: 0, readFiles: new Map(),
     budgetNudgeSent: false };
 
-  const requestTools = params.tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+  const catalog = mcpCatalog(params.tools.filter(t => params.preloadedToolMap.has(t.name)), activeWindow);
+  function expose(tools: Tool[]) {
+    params = { ...params, tools, preloadedToolMap: new Map(tools.map(t => [t.name, t])) };
+    params.onVisibleTools?.(tools);
+  }
+  if (catalog) expose(catalog());
+  const definitions = () => params.tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+  let requestTools = definitions();
   let estimate = estimatorFor(activeProvider.id, activeModel);
   const overhead = () => estimate(params.systemPrompt) + estimateToolTokens(requestTools, estimate);
   let overheadTokens = overhead();
@@ -246,9 +256,11 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
   const child = params.toolContext.depth > 0 ? params.budgetSlot ?? true : false;
   const reviews = params.taskBoard?.reviews;
   const required = () => reviews?.required(params.toolContext.workspaceRoot);
+  const successfulTools = params.selectedSkills?.length && params.hooks?.Stop?.length ? new Set<string>() : undefined;
   const checkStop = () => runHooks(
     params.hooks?.Stop,
-    { event: "Stop", sessionId: params.sessionId, cwd: params.toolContext.cwd, toolResult: "" },
+    { event: "Stop", sessionId: params.sessionId, cwd: params.toolContext.cwd, toolResult: "",
+      ...(successfulTools ? { selectedSkills: params.selectedSkills, successfulTools: [...successfulTools] } : {}) },
     { cwd: params.toolContext.cwd, logger: params.logger, signal: params.signal },
   );
   let budgetWarning = false;
@@ -842,7 +854,22 @@ export async function* queryLoop(params: QueryParams): AsyncGenerator<HarnessEve
       return "completed";
     }
 
-    const { results, wroteSomething } = yield* executeToolBatch(toolUses, params, state);
+    const { results, wroteSomething } = yield* executeToolBatch(toolUses, params, state, requestMessages);
+    if (successfulTools) results.forEach((result, i) => {
+      if (!result.is_error) successfulTools.add(toolUses[i].name);
+    });
+    if (catalog && toolUses.some(t => t.name === "ToolSearch")) {
+      // All calls in this batch saw the same frozen set. Change both the
+      // provider definitions and the execution lookup only between rounds.
+      const next = catalog();
+      if (next.length !== params.tools.length || next.some((t, i) => t !== params.tools[i])) {
+        expose(next);
+        requestTools = definitions();
+        overheadTokens = overhead();
+        previous = undefined;
+        state.lastInputTokens = 0;
+      }
+    }
     state.readOnlyStreak = wroteSomething ? 0 : state.readOnlyStreak + 1;
     state.steps += results.length;
     state.messages = [...state.messages, toolResultMessage(results)];

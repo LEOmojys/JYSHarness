@@ -17,6 +17,7 @@ export type ToolUseBlock = {
 };
 
 export type ToolResultBlock = {
+  images?: ImageBlock[];
   type: "tool_result";
   tool_use_id: string;
   content: string;

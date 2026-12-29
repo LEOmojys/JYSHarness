@@ -250,7 +250,10 @@ export function toWire(messages: Message[]): { role: "user" | "assistant"; conte
         return {
           type: "tool_result",
           tool_use_id: b.tool_use_id,
-          content: b.content,
+          content: b.images?.length ? [
+            { type: "text", text: b.content },
+            ...b.images.map(img => ({ type: "image", source: { type: "base64", media_type: img.mediaType, data: img.data } })),
+          ] : b.content,
           is_error: b.is_error ?? false,
         };
       }

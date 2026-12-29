@@ -10,6 +10,7 @@ let filesPath = "";
 let fileEntries = [];
 let fileError = "";
 let pendingImages = []; // { mediaType, data, name }
+let skillDraft = null;
 
 const BEHAVIOR_LABEL = { deny: "拒绝", ask: "询问", allow: "允许" };
 
@@ -28,6 +29,7 @@ const REASON_LABEL = {
   model_error: "模型错误",
   stop_hook_prevented: "被 Stop Hook 阻止",
   review_required: "依赖变更尚未通过复核",
+  skill_unavailable: "指定技能未加载",
   stalled: "子任务反复修改后测试仍未改善",
   max_output_tokens: "输出被截断（多次续写仍不够）",
 };
@@ -248,19 +250,133 @@ function renderPanel() {
   }
 
   if (activePanel === "skills") {
-    const skills = state.skills || [];
-    if (!skills.length) body.appendChild(el("div", "panel-empty", "暂无技能。添加 .harness/skills/<名称>/SKILL.md"));
-    for (const s of skills) {
-      const item = el("div", "skill-item");
-      item.appendChild(el("div", "skill-name", s.name));
-      if (s.description) item.appendChild(el("div", "skill-desc", s.description));
-      item.appendChild(el("div", "skill-desc", s.source === "project" ? "项目技能" : "用户技能"));
-      body.appendChild(item);
-    }
-    return;
+    body.appendChild(button("ghost", "管理技能", () => openSettings("skills")));
+    return renderSkills(body, state);
   }
 
   body.appendChild(rulesEditor());
+}
+
+function addSkillControls(item, skill, session, skills) {
+  const { name, invocation } = skill;
+  if (invocation) item.appendChild(el("div", "skill-desc", invocation === "auto" ? "仅模型自动选择" : "仅手动指定"));
+  if (invocation === "auto") return;
+  const btn = button("ghost", "使用", () => {
+    if (state?.sessionId !== session) return notice("会话已切换，请重新选择技能。");
+    const input = $("input");
+    const simple = /^[\p{L}_][\p{L}\p{N}_.-]*$/u.test(name) && !/^[A-Z_][A-Z_0-9]*$/.test(name);
+    let task = input.value.trimStart();
+    const prefixes = new Map();
+    // Keep valid selections, replacing stale names in a rejected draft.
+    while (true) {
+      const match = /^\$(?:\[([^\r\n]{1,128}?)\]|(?![A-Z_][A-Z_0-9]*(?:\s|$))([\p{L}_][\p{L}\p{N}_.-]*)(?!\s*=))(?:\s+|$)/u.exec(task);
+      if (!match) break;
+      const previous = match[1] ?? match[2];
+      if (skills.some(s => s.name === previous && s.invocation !== "auto")) prefixes.set(previous, match[0].trim());
+      task = task.slice(match[0].length);
+    }
+    const prefix = simple && !task.startsWith("=") ? "$" + name : "$[" + name + "]";
+    prefixes.set(name, prefix);
+    if (prefixes.size > 3) {
+      const message = "最多组合 3 个技能，请先在输入框移除一个。";
+      return $("settingsModal").classList.contains("hidden") ? notice(message) : settingsMessage(message, true);
+    }
+    input.value = [...prefixes.values()].join(" ") + " " + task;
+    closeSettings();
+    input.dispatchEvent(new Event("input"));
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  });
+  btn.title = "添加到本次任务，发送时一起加载";
+  item.appendChild(btn);
+}
+
+function renderSkills(body, snapshot, manage = false) {
+    const skills = snapshot.skills || [];
+    const project = snapshot.projectSkills || [];
+    const session = snapshot.sessionId;
+    const selected = new Set();
+    const revokeButton = s => button("ghost", s.status === "changed" ? "撤销旧版信任" : "撤销信任", async () => {
+      if (confirm("撤销该项目技能的信任？该工作区进行中的任务将停止，历史消息仍保留。")) await update("revoke", [s.revision]);
+    });
+    const update = async (action, revisions, content) => {
+      try {
+        const res = await fetch("/api/skills", { method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ session, action, revisions, content }) });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "操作失败");
+        if (manage && !["preview", "editor"].includes(action)) {
+          await refreshSkillManager();
+          settingsMessage(data.backup ? "已移除，备份位于 " + data.backup :
+            action === "create" || action === "edit" ? "已保存，请核对当前版本的审核状态。" : "技能信任已更新。");
+        }
+        return data;
+      } catch (e) {
+        if (manage) settingsMessage("技能操作失败，" + e.message, true);
+        else notice("技能审核失败，" + e.message);
+      }
+    };
+    if (manage) skillEditor(body, update);
+    if (skills.length) body.appendChild(el("div", "skill-desc", "点「使用」添加技能，或输入 $技能一 $技能二 任务。最多组合 3 个，删除前缀即可取消。"));
+    body.appendChild(button("ghost", "重新扫描", () => manage ? refreshSkillManager(true) : command("skills")));
+    if (!skills.length && !project.length) body.appendChild(el("div", "panel-empty", "暂无技能。添加 .harness/skills/<名称>/SKILL.md"));
+    const pending = project.filter(s => s.status !== "trusted" && !s.shadowed);
+    if (pending.length) {
+      const submit = button("ghost", "信任选中项", async () => {
+        if (!selected.size || !confirm("信任选中的 " + selected.size + " 个项目技能？技能内容将可供模型使用。")) return;
+        await update("trust", [...selected]);
+      });
+      submit.disabled = true;
+      body.append(submit, el("div", "skill-desc", "逐项查看内容并勾选。仅信任已核实的版本，预览已做常见凭据脱敏。"));
+      for (const s of pending) {
+        const row = el("div", "skill-item");
+        const check = el("input");
+        check.type = "checkbox";
+        check.disabled = true;
+        check.onchange = () => {
+          if (check.checked) selected.add(s.revision);
+          else selected.delete(s.revision);
+          submit.disabled = !selected.size;
+        };
+        const label = el("label", "skill-name", s.name + (s.status === "changed" ? " · 已变更" : " · 待审核"));
+        label.prepend(check);
+        row.append(label, el("div", "skill-desc", s.file));
+        row.appendChild(skillPreview(s, check, update));
+        if (manage) skillActions(row, s, update);
+        if (s.status === "changed") row.appendChild(revokeButton(s));
+        body.appendChild(row);
+      }
+    }
+    for (const s of project.filter(s => s.status === "trusted" || s.shadowed)) {
+      const item = el("div", "skill-item");
+      item.append(el("div", "skill-name", s.name + (s.shadowed ? " · 同名未启用" : " · 已信任")),
+        el("div", "skill-desc", s.file), skillPreview(s, null, update));
+      if (!s.shadowed && s.status === "trusted") addSkillControls(item, s, session, skills);
+      if (manage) skillActions(item, s, update);
+      if (s.status !== "pending") item.appendChild(revokeButton(s));
+      body.appendChild(item);
+    }
+    for (const s of skills.filter(s => s.source !== "project")) {
+      const item = el("div", "skill-item");
+      item.appendChild(el("div", "skill-name", s.name));
+      if (s.description) item.appendChild(el("div", "skill-desc", s.description));
+      item.appendChild(el("div", "skill-desc", s.source === "plugin" ? "插件技能" : "用户技能"));
+      addSkillControls(item, s, session, skills);
+      body.appendChild(item);
+    }
+}
+
+function skillPreview(skill, check, update) {
+  const details = el("details", "skill-desc");
+  details.appendChild(el("summary", "", "查看内容"));
+  details.ontoggle = async () => {
+    if (!details.open || details.querySelector("pre")) return;
+    const data = await update("preview", [skill.revision]);
+    if (!data) return;
+    details.appendChild(el("pre", "", data.content));
+    if (check) check.disabled = false;
+  };
+  return details;
 }
 
 async function saveRules(next) {
@@ -493,6 +609,9 @@ function renderState(next) {
     liveTools.clear();
   }
   state = next;
+  const skillsTab = document.querySelector('#panelTabs [data-panel="skills"]');
+  const awaiting = (next.projectSkills || []).filter(s => s.status !== "trusted" && !s.shadowed).length;
+  if (skillsTab) skillsTab.textContent = awaiting ? "技能 (" + awaiting + ")" : "技能";
   renderForegroundActions(next.sessionId, next.foreground);
   $("brandSub").textContent = next.provider + " · " + next.sessionId.slice(-6);
   $("sessionTitle").textContent = next.title || "新会话";
@@ -667,6 +786,8 @@ function scheduleDeltaFlush() {
 
 function handleEvent(ev) {
   const sid = ev.sessionId || (ev.state && ev.state.sessionId);
+  const draft = skillDraft?.session === sid ? skillDraft : null;
+  if (draft && ev.type === "turn_end") skillDraft = null;
   if (ev.type === "state" && ev.pendingApprovals) syncPermissions(ev.pendingApprovals);
   if (state && sid && ["turn_queued", "turn_start", "turn_end"].includes(ev.type)) {
     const entry = state.sessions?.find(s => s.id === sid);
@@ -828,6 +949,15 @@ function handleEvent(ev) {
       $("stopBtn").classList.add("hidden");
       $("sendBtn").disabled = false;
       if (ev.state) renderState(ev.state);
+      if (ev.skillError) {
+        if (draft && !$("input").value && !pendingImages.length) {
+          $("input").value = draft.text;
+          $("input").dispatchEvent(new Event("input"));
+          pendingImages = draft.images;
+          renderAttachments();
+        }
+        notice("指定技能未加载：" + ev.skillError);
+      }
       $("input").focus();
       break;
     default:
@@ -928,6 +1058,7 @@ async function send() {
     await runSlash(text);
     return;
   }
+  skillDraft = text.startsWith("$") ? { session: state?.sessionId, text, images } : null;
   input.value = "";
   input.style.height = "auto";
   pendingImages = [];
@@ -940,12 +1071,14 @@ async function send() {
     if (res.ok) return;
     // 失败必须把内容还回输入框：以前清了输入却不看结果，服务端返回 400/413
     // 时用户的消息和图片就静默消失了。
+    skillDraft = null;
     input.value = text;
     pendingImages = images;
     renderAttachments();
     const detail = await res.json().catch(() => ({}));
     notice("发送失败（" + res.status + "）：" + (detail.error || "服务端拒绝了这条消息"));
   }).catch((err) => {
+    skillDraft = null;
     input.value = text;
     pendingImages = images;
     renderAttachments();
@@ -1421,7 +1554,9 @@ async function refreshPluginList() {
   box.innerHTML = "";
   let data;
   try {
-    data = await (await fetch("/api/plugins")).json();
+    const response = await fetch("/api/plugins?session=" + encodeURIComponent(appConfig.session));
+    data = await response.json();
+    if (!response.ok) throw new Error(data.error);
   } catch (e) {
     box.appendChild(el("div", "panel-empty", "读取插件失败：" + (e.message || e)));
     return;
@@ -1443,11 +1578,21 @@ async function refreshPluginList() {
     if (plugin.tools) stats.push("工具 " + plugin.tools);
     if (plugin.skills) stats.push("技能 " + plugin.skills);
     if (plugin.hooks) stats.push("hook " + plugin.hooks);
-    info.appendChild(el("div", "plugin-meta", stats.length ? stats.join(" · ") : "无贡献"));
+    if (plugin.commands?.length) stats.push("命令 " + plugin.commands.join("、"));
+    if (plugin.panels) stats.push("面板 " + plugin.panels);
+    info.appendChild(el("div", "plugin-meta", stats.length ? stats.join(" · ") : plugin.enabled ? "暂无工具、技能或命令" : "尚未加载"));
     if (plugin.error) info.appendChild(el("div", "plugin-error", plugin.error));
     row.appendChild(info);
     row.appendChild(button("ghost", plugin.enabled ? "停用" : "启用", () => void togglePlugin(plugin)));
     row.appendChild(button("ghost", "打开目录", () => void openPluginDir(plugin.dir)));
+    row.appendChild(button("ghost destructive", "卸载", async () => {
+      if (!confirm("卸载" + (plugin.source === "user" ? "用户级插件（影响所有项目）" : "项目插件") + " " + plugin.name +
+        "？\n" + plugin.dir + "\n原目录将移入同级 .removed-* 备份目录。")) return;
+      const result = await callPlugins({ action: "uninstall", dir: plugin.dir, name: plugin.name });
+      if (!result) return;
+      settingsMessage("已卸载，备份位于 " + result.backup);
+      await refreshPluginList();
+    }));
     box.appendChild(row);
   }
   for (const err of data.errors || []) {
@@ -1456,30 +1601,35 @@ async function refreshPluginList() {
 }
 
 async function callPlugins(body) {
+  const session = appConfig.session;
   const res = await fetch("/api/plugins", {
     method: "POST",
     headers: { "content-type": "application/json; charset=utf-8" },
-    body: JSON.stringify(body),
-  });
+    body: JSON.stringify({ ...body, session }),
+  }).catch(() => null);
+  if (!res) { settingsMessage("无法连接插件管理服务。", true); return null; }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    notice("插件操作失败：" + (data.error || res.status));
+    settingsMessage("插件操作失败，" + (data.error || res.status), true);
     return null;
   }
+  if (session !== appConfig.session) return null;
+  if (data.panels && session === state.sessionId) applyPluginPanels(data.panels);
   return data;
 }
 
 async function togglePlugin(plugin) {
+  if (!plugin.enabled && !confirm("启用 " + plugin.name + " 将运行插件代码。请确认来源和内容可信。\n" + plugin.dir)) return;
   const data = await callPlugins({ action: "setEnabled", dir: plugin.dir, enabled: !plugin.enabled });
   if (!data) return;
-  notice((plugin.enabled ? "已停用 " : "已启用 ") + plugin.name);
+  settingsMessage((plugin.enabled ? "已停用 " : "已启用 ") + plugin.name + (data.errors?.length ? "，请检查加载错误。" : ""), !!data.errors?.length);
   await refreshPluginList();
 }
 
 async function reloadPlugins() {
   const data = await callPlugins({ action: "reload" });
   if (!data) return;
-  notice("插件已重新加载：" + data.loaded + " 个，工具 " + data.tools + " 个");
+  settingsMessage("已加载 " + data.loaded + " 个插件，工具 " + data.tools + " 个，异常 " + data.errors.length + " 个。", !!data.errors.length);
   await refreshPluginList();
 }
 
@@ -1487,13 +1637,13 @@ async function scaffoldPlugin() {
   const input = $("pluginNewName");
   const name = (input.value || "").trim();
   if (!name) {
-    notice("先填一个插件名，例如 acme");
+    settingsMessage("先填一个插件名，例如 acme", true);
     return;
   }
   const data = await callPlugins({ action: "scaffold", name });
   if (!data) return;
   input.value = "";
-  notice("已创建插件 " + name + "，编辑 .harness/plugins/" + name + "/index.ts");
+  settingsMessage("已创建插件 " + name + "，编辑 .harness/plugins/" + name + "/index.ts");
   await refreshPluginList();
 }
 

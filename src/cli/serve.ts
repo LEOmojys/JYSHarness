@@ -5,7 +5,6 @@ import { Session } from "../core/session.ts";
 import { connectMcpServers } from "../mcp/index.ts";
 import { createProvider } from "../providers/index.ts";
 import type { HarnessSettings } from "../core/config.ts";
-import type { McpServerView } from "../core/configStore.ts";
 import { startServer } from "../server/app.ts";
 import { launchAppWindow, openInBrowser, findBrowser } from "../desktop/launch.ts";
 import { Logger, paint } from "../util/log.ts";
@@ -41,8 +40,7 @@ export async function runServe(argv: string[], desktop: boolean): Promise<void> 
   }
 
   // MCP: connect configured servers once, then share the tools across sessions.
-  const mcp = await connectMcpServers(runtime.settings, logger, args.workspace);
-  if (mcp.tools.length) runtime.session.setExtensionTools(mcp.tools);
+  const mcp = await connectMcpServers(runtime.settings, logger, runtime.session.workspaceRoot);
 
   const makeSession = async (
     workspaceRoot?: string,
@@ -68,7 +66,6 @@ export async function runServe(argv: string[], desktop: boolean): Promise<void> 
       contextWindow: settings.contextWindows ? undefined : settings.contextWindow,
       enableSubagent: settings.enableSubagent !== false && !args.noSubagent,
     });
-    if (mcp.tools.length) fresh.setExtensionTools(mcp.tools);
     return fresh;
   };
 
@@ -89,21 +86,14 @@ export async function runServe(argv: string[], desktop: boolean): Promise<void> 
     return { provider: resolved.provider, model: resolved.model, note: resolved.note };
   };
 
-  let liveMcp = mcp;
-  const reloadMcp = async (servers: McpServerView[]) => {
-    // 关宿主而不是关初始 client：重连后 client 已经换过，关旧的会漏掉新的进程。
-    for (const h of liveMcp.hosts) h.close();
-    const map: Record<string, { command: string; args?: string[]; env?: Record<string, string> }> = {};
-    for (const server of servers) {
-      if (!server.name || !server.command) continue;
-      map[server.name] = { command: server.command, args: server.args, env: server.env };
-    }
-    liveMcp = await connectMcpServers({ ...runtime.settings, mcpServers: map }, logger, args.workspace);
-    return { tools: liveMcp.tools, errors: liveMcp.errors };
+  const reloadMcp = async (root: string, signal: AbortSignal) => {
+    const { settings } = loadRuntimeSettings(args, root, logger);
+    return connectMcpServers(settings, logger, root, signal);
   };
 
   const server = await startServer({
     session: runtime.session,
+    initialMcp: mcp,
     initialPlugins: runtime.plugins,
     makeSession,
     buildProvider,
@@ -113,6 +103,9 @@ export async function runServe(argv: string[], desktop: boolean): Promise<void> 
     providerId: runtime.resolved.provider.id,
     providerNote: runtime.resolved.note,
     autoApprove: args.yes,
+  }).catch(async err => {
+    await Promise.all(mcp.hosts.map(host => host.close()));
+    throw err;
   });
 
   console.log("");
@@ -155,7 +148,6 @@ export async function runServe(argv: string[], desktop: boolean): Promise<void> 
       if (closing) return;
       closing = true;
       await server.close();
-      if (embedded) for (const host of liveMcp.hosts) host.close();
       process.exitCode = code;
       resolve();
     };

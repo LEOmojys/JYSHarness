@@ -15,6 +15,7 @@ export class ApprovalStore {
   readonly history: PermissionRecord[] = [];
   private session = new Set<string>();
   private generation = 0;
+  private lifetime = new AbortController();
 
   get revision(): number { return this.generation; }
   get size(): number { return this.session.size; }
@@ -22,6 +23,9 @@ export class ApprovalStore {
   revoke(): void {
     this.session.clear();
     this.generation++;
+    const previous = this.lifetime;
+    this.lifetime = new AbortController();
+    previous.abort();
   }
 
   record(entry: Omit<PermissionRecord, "at">): void {
@@ -35,6 +39,7 @@ export class ApprovalStore {
     const current = () => this.generation === generation;
     return {
       current,
+      signal: this.lifetime.signal,
       lookup: (key: string) => current() && (task.has(key) ? "task" : this.session.has(key) ? "session" : undefined),
       remember: (scope: "task" | "session", key: string) => {
         if (!current()) return;

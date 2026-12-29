@@ -5,7 +5,7 @@
  * Security: loopback bind, Origin check, workspace-contained file API.
  */
 import { createServer, type Server, type ServerResponse } from "node:http";
-import { HttpError, json, readJson, serveStatic, text } from "./http.ts";
+import { HttpError, json, listenHttp, readJson, serveStatic, text } from "./http.ts";
 import { TurnQueue, type TurnTicket } from "./turnQueue.ts";
 import { readFile, readdir, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -18,12 +18,17 @@ import { realResolve, isInside, sandboxEnforcement, isSandboxMode } from "../san
 import { protectedRead } from "../sandbox/readPolicy.ts";
 import { redactSecrets } from "../util/redact.ts";
 import { loadSettings } from "../core/config.ts";
+import { approvedMcp, changeMcpTrust, mcpIdentity } from "../mcp/trust.ts";
+import { McpClient } from "../mcp/client.ts";
+import { changeProjectFile, previewProjectSkill, reviewProjectSkills } from "../core/skills.ts";
+import { pluginDestination } from "../plugins/manager.ts";
+import { lstatSync, mkdtempSync, renameSync } from "node:fs";
 import { isValidRule, readRuleArrays, writeRuleArrays, type RuleArrays } from "../core/ruleStore.ts";
 import { describeHooks } from "../hooks/hooks.ts";
-import { describeConfig, discoveryKey, readAppConfig, resolveApiKey, saveAppConfig, validateBudgetSettings, type ConfigPatch, type McpServerView, type ProviderName } from "../core/configStore.ts";
+import { describeConfig, discoveryKey, readAppConfig, resolveApiKey, saveAppConfig, validateBudgetSettings, type ConfigPatch, type ProviderName } from "../core/configStore.ts";
 import type { ModelProvider } from "../providers/types.ts";
 import { CatalogError, ModelCatalog, modelsEndpoint } from "../providers/modelCatalog.ts";
-import type { Tool } from "../tools/types.ts";
+import { connectMcpServers, type McpRuntime } from "../mcp/index.ts";
 import { inspectPlugins, loadPlugins, setPluginEnabled } from "../plugins/loader.ts";
 import { shutdownHost, shutdownHosts } from "../plugins/host/client.ts";
 import type { PluginLoadResult } from "../plugins/types.ts";
@@ -45,14 +50,17 @@ import type { Logger } from "../util/log.ts";
 const CLI_MAIN = fileURLToPath(new URL("../cli/main.ts", import.meta.url));
 
 /** Run the CLI in-process-equivalent (separate node) and resolve with its exit code. */
-function runCli(argv: string[]): Promise<number> {
+function runCli(argv: string[]): Promise<{ code: number; error: string }> {
   return new Promise((resolve) => {
     try {
-      const child = spawn(process.execPath, [CLI_MAIN, ...argv], { stdio: "ignore", windowsHide: true });
-      child.on("error", () => resolve(1));
-      child.on("close", (code) => resolve(code ?? 1));
+      const child = spawn(process.execPath, [CLI_MAIN, ...argv], { stdio: ["ignore", "ignore", "pipe"], windowsHide: true,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" } });
+      let error = "";
+      child.stderr.setEncoding("utf8").on("data", chunk => { error = (error + chunk).slice(-800); });
+      child.on("error", () => resolve({ code: 1, error: "无法启动插件管理命令" }));
+      child.on("close", code => resolve({ code: code ?? 1, error: redactSecrets(error.trim()) }));
     } catch {
-      resolve(1);
+      resolve({ code: 1, error: "无法启动插件管理命令" });
     }
   });
 }
@@ -79,11 +87,8 @@ export interface ServerOptions {
   buildProvider?: (cfg: {
     provider: string; model: string; baseUrl?: string; apiKeyEnv?: string; reasoningEffort?: string;
   }) => { provider: ModelProvider; model: string; note: string };
-  /** Reconnect MCP servers after the config changes. */
-  reloadMcp?: (servers: McpServerView[]) => Promise<{
-    tools: Tool[];
-    errors: { server: string; message: string }[];
-  }>;
+  initialMcp?: McpRuntime;
+  reloadMcp?: (workspaceRoot: string, signal: AbortSignal) => Promise<McpRuntime>;
 }
 
 export interface RunningServer {
@@ -142,6 +147,83 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
   const workspacePlugins = new Map<string, Promise<PluginLoadResult>>();
   if (opts.initialPlugins) workspacePlugins.set(opts.session.workspaceRoot, Promise.resolve(opts.initialPlugins));
 
+  // A workspace owns its connections. Changing the visible tab does not end a
+  // background turn, while dropping the last session must release its servers.
+  type WorkspaceMcp = {
+    lifetime: AbortController;
+    ready: Promise<McpRuntime>;
+    live?: McpRuntime;
+    pending?: Set<{ name: string; abort: AbortController; done: Promise<unknown> }>;
+  };
+  const connections = new Map<string, WorkspaceMcp>();
+  if (opts.initialMcp) connections.set(opts.session.workspaceRoot, {
+    lifetime: new AbortController(), live: opts.initialMcp, ready: Promise.resolve(opts.initialMcp),
+  });
+
+  // Temporary handshakes (test connection / approve one server) also own a
+  // process. Track them until it has either been published or actually closed.
+  async function trackMcp<T>(entry: WorkspaceMcp, name: string, run: (signal: AbortSignal) => Promise<T>) {
+    const abort = new AbortController();
+    const pending = entry.pending ??= new Set();
+    const task = { name, abort, done: run(abort.signal) };
+    pending.add(task);
+    try { return await task.done; }
+    finally { pending.delete(task); }
+  }
+
+  async function releaseMcp(root: string, revoke?: string): Promise<void> {
+    const old = connections.get(root);
+    if (!old) return;
+    if (!revoke) {
+      connections.delete(root);
+      old.lifetime.abort();
+    }
+    const pending = [...old.pending ?? []].filter(task => !revoke || task.name === revoke);
+    for (const task of pending) task.abort.abort();
+    const drained = Promise.allSettled(pending.map(task => task.done));
+    const prefix = revoke ? "mcp__" + revoke + "__" : "mcp__";
+    const live = old.live;
+    // An in-progress connection was never published; a newer reload owns its UI.
+    if (!live) {
+      const partial = await old.ready.catch(() => undefined);
+      await Promise.all([drained, ...(partial?.hosts.map(h => h.close()) ?? [])]);
+      return;
+    }
+    const stopped = live.hosts.filter(h => !revoke || h.name === revoke).map(h => h.close());
+    if (revoke) {
+      live.hosts = live.hosts.filter(h => h.name !== revoke);
+      live.clients = live.clients.filter(c => c.name !== revoke);
+      live.tools = live.tools.filter(t => !t.name.startsWith(prefix));
+      live.errors = live.errors.filter(e => e.server !== revoke);
+    }
+    for (const h of sessions.values()) if (h.session.workspaceRoot === root) {
+      for (const [id, pending] of h.pending) {
+        if (pending.event.toolName.startsWith(prefix)) resolveApproval(h, id, "deny");
+      }
+      if (h.session.extensionTools.length) h.session.setExtensionTools(revoke ? live.tools : []);
+    }
+    await Promise.all([drained, ...stopped]);
+  }
+
+  function reloadMcp(root: string) {
+    const drained = releaseMcp(root);
+    const lifetime = new AbortController();
+    const ready = drained.then(async () => {
+      lifetime.signal.throwIfAborted();
+      const mcp = await opts.reloadMcp!(root, lifetime.signal);
+      if (!lifetime.signal.aborted) {
+        entry.live = mcp;
+        for (const h of sessions.values()) {
+          if (h.session.workspaceRoot === root) h.session.setExtensionTools(mcp.tools);
+        }
+      }
+      return mcp;
+    });
+    const entry: WorkspaceMcp = { lifetime, ready };
+    connections.set(root, entry);
+    return entry;
+  }
+
   function pluginsFor(root: string): Promise<PluginLoadResult> {
     const existing = workspacePlugins.get(root);
     if (existing) return existing;
@@ -160,6 +242,23 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
     const live = liveModels.get(session.workspaceRoot);
     if (live) session.setProvider(live.provider, live.model);
     session.applyPlugins(await pluginsFor(session.workspaceRoot));
+    if (closing) throw new Error("服务正在关闭。");
+    const root = session.workspaceRoot;
+    if (connections.has(root) || (opts.initialMcp && opts.reloadMcp)) {
+      let entry = connections.get(root) ?? reloadMcp(root);
+      while (true) {
+        const mcp = await entry.ready.catch(err => {
+          if (!entry.lifetime.signal.aborted) throw err;
+        });
+        if (mcp && !entry.lifetime.signal.aborted) {
+          session.setExtensionTools(mcp.tools);
+          break;
+        }
+        const next = connections.get(root);
+        if (!next) throw new Error("工作区已关闭。");
+        entry = next;
+      }
+    }
     const hosted: Hosted = { session, running: false, queued: false, abort: null, pending: new Map(), changes: [] };
     sessions.set(session.sessionId, hosted);
     session.jobs.onForegroundChange = () => {
@@ -275,7 +374,12 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       workspace: s.workspaceRoot,
       // 还没开始过的会话用目录名区分，否则侧栏会堆一排"新会话"。
       title: displayTitle(s),
-      messages: s.messages,
+      // The UI renders the text preview. Avoid re-sending base64 with every state refresh.
+      messages: s.messages.map(m => ({ ...m, content: m.content.map(b => {
+        if (b.type !== "tool_result" || !b.images) return b;
+        const { images, ...preview } = b;
+        return preview;
+      }) })),
       tools: s.tools.map((t) => ({ name: t.name, description: t.description, readOnly: t.isReadOnly })),
       stats: s.stats,
       cost: s.cost(),
@@ -297,7 +401,8 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       changes: h.changes.slice(-40),
       jobs: jobsFor(s),
       foreground: s.jobs.foregroundList(),
-      skills: s.skills.map((k) => ({ name: k.name, description: k.description, source: k.source })),
+      skills: s.skills.map((k) => ({ name: k.name, description: k.description, source: k.source, invocation: k.invocation })),
+      projectSkills: s.projectSkills,
       checkpoints: s.checkpoints.depth(),
       ruleArrays: readRuleArrays(s.workspaceRoot),
       rules: [...s.rules.deny, ...s.rules.ask, ...s.rules.allow].map((r) => ({
@@ -350,8 +455,16 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       provider: h.session.provider.id,
       model: h.session.model,
     });
+    const servers = loadSettings(h.session.workspaceRoot).settings.mcpServers ?? {};
     return {
       ...cfg,
+      mcpServers: cfg.mcpServers.map(row => {
+        const server = servers[row.name];
+        if (!server) return row;
+        const { revision, grant } = mcpIdentity(h.session.workspaceRoot, row.name, server);
+        return { ...row, revision, trusted: !!grant, readOnlyHints: grant?.readOnlyHints,
+          envNames: Object.keys(server.env ?? {}) };
+      }),
       model: { ...cfg.model, contextWindow: h.session.contextWindow, windowOverride: h.session.windowOverride,
         trigger: h.session.compaction.softLimit, target: h.session.compaction.targetTokens },
       active: { provider: h.session.provider.id, model: h.session.model },
@@ -435,6 +548,7 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
     h.abort = controller;
     const sessionId = h.session.sessionId;
     if (h.queued) broadcast({ type: "turn_queued", sessionId });
+    let skillError: string | undefined;
     const acquired = await ticket.ready;
     h.queued = false;
     try {
@@ -443,6 +557,7 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       // 旁路：子 Agent 的进度在运行中就能到前端，不必等这一轮结束。
       const live = (ev: unknown) => broadcast({ ...(ev as Record<string, unknown>), sessionId });
       for await (const ev of h.session.send(text, controller.signal, images, live)) {
+        if (ev.type === "done" && ev.reason === "skill_unavailable") skillError = ev.error;
         broadcast({ ...ev, sessionId, ...(ev.type === "timing" ? { tps: h.session.cost().tps } : {}) });
         if (ev.type === "tool_end") {
           const meta = (ev.result.metadata ?? {}) as { todos?: unknown; changes?: { path: string; created: boolean; diff: unknown[] }[] };
@@ -473,7 +588,7 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       const stored = await storedSessions(h);
       h.running = false;
       h.abort = null;
-      broadcast({ type: "turn_end", sessionId, state: snapshot(h, stored) });
+      broadcast({ type: "turn_end", sessionId, state: snapshot(h, stored), skillError });
     }
   }
 
@@ -640,7 +755,11 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
             }
             const removed = await store.remove(body.id);
             if (!live && !removed) return json(res, 404, { error: "会话不存在" });
-            if (live) sessions.delete(body.id);
+            if (live) {
+              sessions.delete(body.id);
+              const root = live.session.workspaceRoot;
+              if (![...sessions.values()].some(h => h.session.workspaceRoot === root)) await releaseMcp(root);
+            }
             if (!sessions.has(activeId)) activeId = current().session.sessionId;
             return json(res, 200, await buildState(current()));
           }
@@ -701,6 +820,33 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         }
         await emitState(h);
         return json(res, 200, { ok: true });
+      }
+
+      if (route === "/api/skills" && req.method === "POST") {
+        const { session, action, revisions, content } = await readJson(req) as {
+          session: string; action: "preview" | "editor" | "trust" | "revoke" | "create" | "edit" | "remove"; revisions: string[]; content?: string;
+        };
+        const h = sessions.get(session);
+        if (!h) return json(res, 404, { error: "请重新打开会话。" });
+        const root = h.session.workspaceRoot;
+        let backup;
+        try {
+          if (action === "preview" || action === "editor") {
+            const content = previewProjectSkill(root, h.session.projectSkills, revisions?.[0], action === "editor");
+            return json(res, 200, { content });
+          }
+          if (action === "create" || action === "edit" || action === "remove") {
+            backup = changeProjectFile(root, h.session.projectSkills, action, revisions?.[0], content);
+          } else reviewProjectSkills(root, revisions, action);
+        } catch (err) {
+          return json(res, 409, { error: err instanceof Error ? err.message : "技能审核失败。" });
+        }
+        for (const other of sessions.values()) if (other.session.workspaceRoot === root) {
+          if (["revoke", "edit", "remove"].includes(action) && other.running) cancelTurn(other);
+          other.session.refreshSkills();
+          await emitState(other);
+        }
+        return json(res, 200, { ok: true, backup });
       }
 
       if (route === "/api/command" && req.method === "POST") {
@@ -797,6 +943,51 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         const body = (await readJson(req)) as ConfigPatch & { session?: string };
         const h0 = body.session === undefined ? current() : sessions.get(body.session);
         if (!h0) return json(res, 404, { error: "会话已关闭，请重新打开设置。" });
+        if (closing || isRemoving(h0)) return json(res, 409, { error: "工作区正在关闭。" });
+        if (body.mcpTrust) {
+          const root = h0.session.workspaceRoot;
+          const server = loadSettings(root).settings.mcpServers?.[body.mcpTrust.name];
+          if (!server || !opts.reloadMcp) return json(res, 400, { error: "MCP 服务不存在或不支持重连。" });
+          try {
+            changeMcpTrust(root, server, body.mcpTrust);
+            const { name, allow } = body.mcpTrust;
+            let mcpErrors: string[] = [];
+            const currentMcp = connections.get(root);
+            if (currentMcp?.live) {
+              const live = currentMcp.live;
+              const stopped = releaseMcp(root, name);
+              if (!allow) await stopped;
+              else {
+                const added = await trackMcp(currentMcp, name, async signal => {
+                  await stopped;
+                  if (signal.aborted) return;
+                  const one = await connectMcpServers({ mcpServers: { [name]: server } }, logger, root, signal);
+                  if (signal.aborted) {
+                    await Promise.all(one.hosts.map(host => host.close()));
+                    return;
+                  }
+                  live.hosts.push(...one.hosts);
+                  live.clients.push(...one.clients);
+                  live.tools = live.tools.concat(one.tools);
+                  live.errors.push(...one.errors);
+                  for (const h of sessions.values()) if (h.session.workspaceRoot === root) h.session.setExtensionTools(live.tools);
+                  return one;
+                });
+                if (!added) return json(res, 409, { error: "MCP 配置已再次更新，请刷新。" });
+                mcpErrors = added.errors.map(e => redactSecrets(e.message));
+              }
+            } else {
+              const entry = reloadMcp(root);
+              const mcp = await entry.ready;
+              if (entry.lifetime.signal.aborted) return json(res, 409, { error: "MCP 配置已再次更新，请刷新。" });
+              if (allow) mcpErrors = mcp.errors.filter(e => e.server === name).map(e => redactSecrets(e.message));
+            }
+            for (const h of sessions.values()) if (h.session.workspaceRoot === root) await emitState(h);
+            return json(res, 200, { ok: true, config: configPayload(h0), mcpErrors });
+          } catch (err) {
+            return json(res, 400, { error: err instanceof Error ? err.message : "无法更新 MCP 授权。" });
+          }
+        }
         const locked = h0.session.managedConflict(body);
         if (locked) return json(res, 403, { error: "管理员已固定此设置：" + locked });
         if (body.provider === "compatible" && !body.baseUrl) {
@@ -825,7 +1016,8 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         // Fail before writing anything: a saved config with no usable key would
         // brick the next start.
         const targetProvider = body.provider ?? h0.session.provider.id;
-        if (targetProvider !== "mock") {
+        const mcpOnly = body.mcpServers && Object.keys(body).every(k => ["session", "mcpServers", "scope"].includes(k));
+        if (targetProvider !== "mock" && !mcpOnly) {
           if (body.baseUrl !== undefined && !body.apiKey?.trim() &&
               !discoveryKey(targetProvider as ProviderName, body.baseUrl)) {
             return json(res, 400, { error: "此地址没有匹配的密钥，请填写对应的 API Key。" });
@@ -836,9 +1028,15 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
             return json(res, 400, { error: "缺少 API Key：请先填写密钥再保存" });
           }
         }
-        const savedConfig = saveAppConfig(h0.session.workspaceRoot, body, {
-          provider: h0.session.provider.id, model: h0.session.model,
-        });
+        let savedConfig;
+        try {
+          savedConfig = saveAppConfig(h0.session.workspaceRoot, body, {
+            provider: h0.session.provider.id, model: h0.session.model,
+          });
+        } catch (err) {
+          if (!body.mcpServers) throw err;
+          return json(res, 400, { error: redactSecrets(err instanceof Error ? err.message : "保存 MCP 配置失败") });
+        }
         const swap = !!(body.provider || body.model || body.baseUrl !== undefined ||
           body.reasoningEffort !== undefined || body.apiKey !== undefined);
         let swapError: string | null = null;
@@ -891,13 +1089,30 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
           }
         }
 
+        const mcpErrors: string[] = [];
         if (opts.reloadMcp && body.mcpServers) {
-          try {
-            const mcp = await opts.reloadMcp(body.mcpServers);
-            for (const h of sessions.values()) h.session.setExtensionTools(mcp.tools);
-          } catch (err) {
-            swapError = swapError ?? (err instanceof Error ? err.message : String(err));
+          // Also invalidate a workspace still opening its first session.
+          if (body.scope === "user") for (const root of connections.keys()) {
+            if (!configs.has(root)) configs.set(root, readAppConfig({ workspaceRoot: root }));
           }
+          await Promise.all([...configs].map(async ([root, config]) => {
+            if (body.scope === "user" && config.mcpScope !== "user") return;
+            if (removingWorktree && isInside(removingWorktree, root)) return;
+            const entry = reloadMcp(root);
+            try {
+              const mcp = await entry.ready;
+              if (entry.lifetime.signal.aborted) return;
+              const servers = loadSettings(root).settings.mcpServers ?? {};
+              for (const e of mcp.errors) {
+                const server = servers[e.server];
+                if (server && !mcpIdentity(root, e.server, server).grant) continue;
+                const where = root === h0.session.workspaceRoot ? "" : root + " · ";
+                mcpErrors.push(where + e.server + " — " + redactSecrets(e.message));
+              }
+            } catch (err) {
+              if (!entry.lifetime.signal.aborted) mcpErrors.push(redactSecrets(err instanceof Error ? err.message : String(err)));
+            }
+          }));
         }
 
         for (const h of sessions.values()) await emitState(h);
@@ -905,7 +1120,33 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         // 少了 active/workspace 就会在 renderSettings 里抛错，把表单炸成空白。
         const cfg = configPayload(h0);
         if (swapError) return json(res, 400, { error: swapError, config: cfg });
-        return json(res, 200, { ok: true, config: cfg });
+        return json(res, 200, { ok: true, config: cfg, mcpErrors });
+      }
+
+      if (route === "/api/mcp/test" && req.method === "POST") {
+        const { session, name, revision } = await readJson(req) as { session: string; name: string; revision: string };
+        const hosted = sessions.get(session);
+        if (closing || !hosted || isRemoving(hosted)) return json(res, 409, { error: "工作区正在关闭。" });
+        const root = hosted.session.workspaceRoot;
+        const entry = connections.get(root);
+        const cfg = root && loadSettings(root).settings.mcpServers?.[name];
+        if (!root || !cfg || mcpIdentity(root, name, cfg).revision !== revision)
+          return json(res, 409, { error: "服务已变化，请重新打开设置。" });
+        const start = Date.now();
+        try {
+          const approval = approvedMcp(root, name, cfg);
+          const probe = async (signal?: AbortSignal) => {
+            const client = await McpClient.connect(name, approval.resolved, logger, signal);
+            try {
+              signal?.throwIfAborted();
+              approval.verify(client.tools);
+              return { count: client.tools.length, ms: Date.now() - start };
+            } finally { await client.close(); }
+          };
+          return json(res, 200, await (entry ? trackMcp(entry, name, probe) : probe()));
+        } catch (err) {
+          return json(res, 400, { error: redactSecrets(err instanceof Error ? err.message : "连接失败").slice(0, 300) });
+        }
       }
 
       if (route === "/api/config/test" && req.method === "POST") {
@@ -1005,16 +1246,22 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       }
 
       if (route === "/api/plugins" && req.method === "GET") {
-        const ws = current().session.workspaceRoot;
+        const id = url.searchParams.get("session");
+        const ws = (id ? sessions.get(id) : current())?.session.workspaceRoot;
+        if (!ws) return json(res, 404, { error: "会话已关闭。" });
         const infos = inspectPlugins(ws);
         const loaded = await pluginsFor(ws);
         const byDir = new Map(loaded.plugins.map((p) => [p.dir, p]));
+        const runtimes = new Map(loaded.runtimes.map(rt => [rt.pluginDir, rt]));
         return json(res, 200, {
           workspace: ws,
           plugins: infos.map((info) => {
             const hit = byDir.get(info.dir);
+            const runtime = runtimes.get(info.dir);
             return {
               ...info,
+              commands: runtime?.commands.map(cmd => "/" + cmd.name.replace(/^\//, "")) ?? [],
+              panels: runtime?.panels.length ?? 0,
               tools: hit?.tools ?? 0,
               skills: hit?.skills ?? 0,
               hooks: hit?.hooks ?? 0,
@@ -1025,14 +1272,36 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       }
 
       if (route === "/api/plugins" && req.method === "POST") {
-        const ws = current().session.workspaceRoot;
-        const body = (await readJson(req)) as { action?: string; dir?: string; enabled?: boolean; name?: string };
+        const body = (await readJson(req)) as { session?: string; action?: string; dir?: string; enabled?: boolean; name?: string; source?: string };
+        const ws = (body.session === undefined ? current() : sessions.get(body.session))?.session.workspaceRoot;
+        if (!ws || (!body.session && ["install", "uninstall"].includes(body.action ?? "")))
+          return json(res, 404, { error: "请重新打开设置。" });
+        let backup;
         const target = typeof body.dir === "string" ? inspectPlugins(ws).find((p) => p.dir === body.dir) : undefined;
-        if ((body.action === "setEnabled" || body.action === "open") && !target) {
+        if (["setEnabled", "open", "uninstall"].includes(body.action ?? "") && !target) {
           return json(res, 400, { error: "unknown plugin directory" });
         }
 
-        if (body.action === "setEnabled" && target) {
+        if (target && body.action !== "open") {
+          const safe = pluginDestination(ws, path.basename(target.dir), target.source);
+          const file = path.join(safe, "plugin.json");
+          if (path.relative(safe, realResolve(target.dir)) || path.relative(file, realResolve(file)) || lstatSync(file).nlink !== 1)
+            return json(res, 400, { error: "无法管理链接目录或清单。" });
+        }
+        if (body.action === "install") {
+          let src = typeof body.source === "string" ? body.source.trim() : "";
+          if (/^https:\/\/github\.com\/[a-z\d-]+\/[\w.-]+\/?$/i.test(src)) src = src.replace(/\/$/, "").replace(/(?:\.git)?$/, ".git");
+          else if (!path.isAbsolute(src) || /^[\\/]{2}/.test(src) || !lstatSync(src, { throwIfNoEntry: false })?.isDirectory())
+            return json(res, 400, { error: "请输入本地插件目录的绝对路径或 GitHub HTTPS 仓库地址。" });
+          const result = await runCli(["plugin", "install", src, "--workspace", ws, "--disabled"]);
+          if (result.code) return json(res, 400, { error: result.error || "插件安装失败。" });
+        } else if (body.action === "uninstall" && target) {
+          if (body.name !== target.name) return json(res, 409, { error: "插件已变化，请刷新。" });
+          shutdownHost(target.dir);
+          const archive = mkdtempSync(path.join(path.dirname(target.dir), ".removed-"));
+          backup = path.join(archive, path.basename(target.dir));
+          renameSync(target.dir, backup);
+        } else if (body.action === "setEnabled" && target) {
           setPluginEnabled(target.dir, body.enabled !== false);
           shutdownHost(target.dir);
         } else if (body.action === "open" && body.dir) {
@@ -1046,11 +1315,12 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
           return json(res, 200, { ok: true });
         } else if (body.action === "scaffold" && body.name) {
           const name = String(body.name).trim();
-          if (!/^[a-zA-Z0-9._-]+$/.test(name)) {
+          if (!/^[a-zA-Z0-9_][a-zA-Z0-9._-]*$/.test(name)) {
             return json(res, 400, { error: "插件名只能包含字母、数字、点、下划线、连字符" });
           }
-          const code = await runCli(["plugin", "new", name, "--workspace", ws]);
-          if (code !== 0) return json(res, 400, { error: "脚手架创建失败（见控制台）" });
+          pluginDestination(ws, name);
+          const result = await runCli(["plugin", "new", name, "--workspace", ws]);
+          if (result.code) return json(res, 400, { error: result.error || "脚手架创建失败" });
         } else if (body.action !== "reload" && body.action !== "setEnabled") {
           return json(res, 400, { error: "unknown action" });
         }
@@ -1071,6 +1341,7 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
         const loaded = await pluginsFor(ws);
         return json(res, 200, {
           ok: true,
+          backup, panels: panelsOf(ws),
           loaded: loaded.plugins.length,
           tools: loaded.tools.length,
           errors: loaded.errors,
@@ -1204,7 +1475,20 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
             return json(res, 409, { error: "工作树中还有排队、运行或清理中的任务，请先取消或等待完成。" });
           }
           await Promise.all(affected.map(h => h.session.flushPersist()));
-          const removed = await removeWorktree(repo, target, body.force === true);
+          const roots = [...connections.keys()].filter(root => isInside(target, root));
+          // A local server's cwd can keep a Windows checkout open.
+          if (roots.length && !(await listWorktrees(repo)).some(w => !w.isMain && path.relative(realResolve(w.path), target) === "")) {
+            return json(res, 400, { error: "只能删除已登记的非主工作树。" });
+          }
+          await Promise.all(roots.map(root => releaseMcp(root)));
+          let removed;
+          try {
+            removed = await removeWorktree(repo, target, body.force === true);
+          } finally {
+            if (!removed?.ok && !closing && opts.reloadMcp) {
+              await Promise.allSettled(roots.map(root => reloadMcp(root).ready));
+            }
+          }
           if (!removed.ok) return json(res, 400, { error: removed.error });
           if (isRemoving(current())) await switchTo(realResolve(repo));
           for (const h of affected) sessions.delete(h.session.sessionId);
@@ -1276,12 +1560,7 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
     }
   });
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(port, host, () => resolve());
-  });
-
-  const actualPort = (server.address() as { port: number }).port;
+  const actualPort = await listenHttp(server, port, host);
 
   // 端口只有 listen 之后才知道，所以白名单在这里填。
   const openToLan = host === "0.0.0.0" || host === "::";
@@ -1297,6 +1576,7 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
     close: async () => {
       closing = true;
       for (const h of sessions.values()) cancelTurn(h);
+      const mcpClosed = Promise.all([...connections.keys()].map(root => releaseMcp(root)));
       // 关窗口/ Ctrl+C 时进程马上要走：先等回合退出再排空落盘队列，
       // 否则最后几条消息还在 append 队列里，进程已经没了（"关掉就少一轮"）。
       await Promise.all([...sessions.values()].map(async (h) => {
@@ -1316,6 +1596,7 @@ export async function startServer(opts: ServerOptions): Promise<RunningServer> {
       clients.clear();
       // 插件宿主是独立子进程，关闭时必须一起收掉，否则残留孤儿进程
       for (const root of workspacePlugins.keys()) shutdownHosts(root);
+      await mcpClosed;
       // SSE / keep-alive 会把 close 拖住几秒：先掐空闲连接，再给 1s 兜底。
       server.closeIdleConnections?.();
       const timer = setTimeout(() => server.closeAllConnections?.(), 1000);

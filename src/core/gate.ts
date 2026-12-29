@@ -14,9 +14,11 @@ import type { PreparedCall } from "../tools/registry.ts";
 import type { ToolResult } from "../tools/types.ts";
 import type { ToolResultBlock } from "./types.ts";
 import type { QueryParams } from "./query.ts";
+import { inspectMcpInput } from "../mcp/arguments.ts";
 
 export function toResultBlock(id: string, _name: string, r: ToolResult): ToolResultBlock {
-  return { type: "tool_result", tool_use_id: id, content: r.content, is_error: r.isError };
+  return { type: "tool_result", tool_use_id: id, content: r.content, is_error: r.isError,
+    ...(r.images?.length ? { images: r.images } : {}) };
 }
 
 /** PreToolUse hook + permission pipeline. Returns a blocking tool_result, or null if allowed. */
@@ -36,7 +38,7 @@ export async function gateCall(
     return { type: "tool_result", tool_use_id: request.id, is_error: true,
       content: "Prerequisite changed. Tool not started. Redelegate after rechecking the prerequisite." };
   }
-  const tool = call.tool!;
+  let tool = call.tool!;
 
   // Layer 3: PreToolUse hooks.
   const pre = await runHooks(
@@ -94,6 +96,13 @@ export async function gateCall(
     call.concurrencySafe = tool.isConcurrencySafe(next);
   }
 
+  // Use the final, post-hook arguments for scheduling, the operation ledger
+  // and retry policy as well as the permission decision.
+  const mcp = request.name.startsWith("mcp__") ? inspectMcpInput(request.name, request.input) : undefined;
+  if (mcp?.writes && tool.isReadOnly) {
+    tool = call.tool = { ...tool, isReadOnly: false, retries: 0 };
+    call.concurrencySafe = false;
+  }
   const cwd = params.toolContext.cwd;
   if (request.name === "Bash" && params.handoff?.allowsCommand(request.input) === false) {
     audit("deny", "tool_check_deny");
@@ -107,12 +116,17 @@ export async function gateCall(
   const paths = () => {
     const raw = request.name === "Glob" ? request.input.path || cwd
       : request.name === "Grep" ? request.input.path || params.permission.workspaceRoot
-      : request.input.file_path || request.input.path;
+      : request.input.file_path || request.input.path || request.input.outPath || request.input.outputPath || request.input.output_path;
     if (typeof raw !== "string" || !raw) return undefined;
     const requested = path.resolve(cwd, raw);
     return { requested, resolved: realResolve(requested), realRoot: realResolve(params.permission.workspaceRoot) };
   };
-  const target = paths();
+  const target = mcp ? undefined : paths();
+  const mcpTargets = () => mcp && !mcp.invalid ? mcp.paths.map(({ raw }) => {
+    const requested = path.resolve(tool.mcpCwd ?? cwd, raw);
+    return { requested, resolved: realResolve(requested) };
+  }) : undefined;
+  const reviewed = mcpTargets();
   const evaluate = () => decidePermission(
     {
       toolName: request.name,
@@ -121,6 +135,7 @@ export async function gateCall(
       isDestructive: tool.isDestructive,
       hookAsk: pre.decision === "ask" ? pre.reason || "执行前钩子要求确认。" : undefined,
       paths: target,
+      mcpTargets: reviewed,
       toolCheck: tool.toolCheck ? (input) => tool.toolCheck!(input, params.toolContext) : undefined,
     },
     params.permission,
@@ -138,9 +153,9 @@ export async function gateCall(
     message: "上次相同操作可能已经生效，重试可能重复写入或扣费。请先核实，仅在确认需要重试时允许本次操作。" +
       (initial.behavior === "ask" ? " " + initial.message : ""),
   } : initial;
-  const key = grantKey(cwd, request.name, request.input, target?.resolved);
+  const key = grantKey(cwd, request.name, request.input, mcp ? JSON.stringify(reviewed) : target?.resolved);
   const unchanged = () => params.approvals?.current() !== false &&
-    key === grantKey(cwd, request.name, request.input, paths()?.resolved);
+    key === grantKey(cwd, request.name, request.input, mcp ? JSON.stringify(mcpTargets()) : paths()?.resolved);
   // A decision may wait on a user, another tool in this batch or both.
   call.checkApproval = () => {
     try {
